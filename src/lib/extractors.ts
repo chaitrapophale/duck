@@ -265,3 +265,32 @@ export function dedupeSources(sources: SourceItem[]): SourceItem[] {
   }
   return out;
 }
+
+export function rankAndFilterSources(
+  sources: SourceItem[],
+  question: string,
+  scoreFn: (query: string, text: string) => number,
+  maxCount: number
+): SourceItem[] {
+  const deduped = dedupeSources(sources);
+  const scored = deduped
+    .map((s) => {
+      const hay = `${s.title} ${s.snippet ?? ""} ${s.url}`;
+      const score = scoreFn(question, hay);
+      // Slight bonus for authoritative web search / academic sources
+      const bonus =
+        s.provider === "OpenAlex" || s.provider === "Wikipedia" ? 0.05 : s.provider === "Tavily" || s.provider === "Exa" ? 0.04 : 0;
+      return { ...s, relevance: Number((score + bonus).toFixed(3)) };
+    })
+    .sort((a, b) => (b.relevance ?? 0) - (a.relevance ?? 0));
+
+  // Keep only relevant sources when we have at least one matching source
+  const matching = scored.filter((s) => (s.relevance ?? 0) >= 0.2);
+  const chosen = matching.length > 0 ? matching : scored.filter((s) => (s.relevance ?? 0) > 0);
+  const finalPool = chosen.length > 0 ? chosen : scored;
+
+  return finalPool.slice(0, maxCount).map((s, idx) => ({
+    ...s,
+    id: `src-${idx + 1}`,
+  }));
+}

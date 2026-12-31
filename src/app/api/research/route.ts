@@ -1,18 +1,23 @@
+import { NextResponse } from "next/server";
 import { z } from "zod";
 import { runResearchAgent } from "@/lib/agent";
 import { GeminiError } from "@/lib/gemini";
-import { ProduckError } from "@/lib/produck";
+import { ProduckError, SERVICE_BUSY_MESSAGE } from "@/lib/produck";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const RequestSchema = z.object({
-  question: z.string().trim().min(3, "Please enter a research question (at least 3 characters).").max(800),
+  question: z.string().trim().min(3, "Please enter a question (at least 3 characters).").max(1000),
   mode: z.enum(["quick", "deep"]).default("quick"),
+  category: z.string().trim().max(60).optional().nullable(),
 });
 
-function sseLine(event: string, data: unknown): string {
-  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+function sanitizeUserError(message: string): string {
+  // Never leak raw HTML, API paths, or model names to users
+  if (/<html|<body|<!doctype/i.test(message)) return SERVICE_BUSY_MESSAGE;
+  if (/\/api\/v\d+|generativelanguage|gemini-\d/i.test(message)) return SERVICE_BUSY_MESSAGE;
+  return message;
 }
 
 export async function POST(req: Request) {
@@ -21,81 +26,73 @@ export async function POST(req: Request) {
     const body = await req.json();
     parsed = RequestSchema.safeParse(body);
   } catch {
-    return new Response(JSON.stringify({ error: "Invalid JSON request body." }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" },
-    });
+    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
   }
 
   if (!parsed.success) {
-    return new Response(
-      JSON.stringify({ error: parsed.error.issues[0]?.message || "Invalid request." }),
-      {
-        status: 400,
-        headers: { "Content-Type": "application/json" },
-      }
+    return NextResponse.json(
+      { error: parsed.error.issues[0]?.message || "Invalid request." },
+      { status: 400 }
     );
   }
 
-  const { question, mode } = parsed.data;
-  const encoder = new TextEncoder();
+  const { question, mode, category } = parsed.data;
+  console.log(`[Research] Starting (${mode}) "${question.slice(0, 100)}"`);
 
-  const stream = new ReadableStream({
-    async start(controller) {
-      const send = (event: string, data: unknown) => {
-        try {
-          controller.enqueue(encoder.encode(sseLine(event, data)));
-        } catch {
-          // stream already closed
-        }
-      };
+  try {
+    const report = await runResearchAgent({
+      question,
+      mode,
+      optionalCategory: category,
+      // Logs stay strictly in the server terminal — never streamed to UI
+      emit: (ev) => {
+        const meta = [ev.api, typeof ev.latencyMs === "number" ? `${ev.latencyMs}ms` : ""].filter(Boolean).join(" · ");
+        console.log(`[Research][${ev.stage}][${ev.status}] ${ev.title}${meta ? ` (${meta})` : ""}${ev.detail ? ` — ${ev.detail}` : ""}`);
+      },
+    });
 
-      try {
-        const report = await runResearchAgent({
-          question,
-          mode,
-          emit: (activityEvent) => {
-            send("activity", activityEvent);
-          },
-        });
-        send("report", report);
-      } catch (err) {
-        let errorCode = "RESEARCH_ERROR";
-        let message = err instanceof Error ? err.message : "An unexpected error occurred.";
+    // Strip internal API route IDs and model names before returning to browser
+    const publicReport = {
+      id: report.id,
+      question: report.question,
+      mode: report.mode,
+      category: report.category,
+      categoryAutoDetected: report.categoryAutoDetected,
+      title: report.title,
+      disclaimer: report.disclaimer,
+      shortAnswer: report.shortAnswer,
+      summary: report.summary,
+      sections: report.sections,
+      followUpQuestions: report.followUpQuestions,
+      sources: report.sources,
+      crossCheckNotes: report.crossCheckNotes,
+      hasPartialFailures: report.partialFailures.length > 0,
+      createdAt: report.createdAt,
+    };
 
-        if (err instanceof GeminiError) {
-          errorCode = `GEMINI_${err.code}`;
-          message = err.message;
-        } else if (err instanceof ProduckError) {
-          errorCode = `PRODUCK_${err.code}`;
-          message = err.message;
-        }
+    return NextResponse.json({ report: publicReport });
+  } catch (err) {
+    console.error("[Research] Failed:", err);
 
-        send("activity", {
-          id: crypto.randomUUID(),
-          stage: "error",
-          status: "error",
-          title: "Research stopped",
-          detail: message,
-          timestamp: new Date().toISOString(),
-        });
-        send("agent_error", { code: errorCode, message });
-      } finally {
-        try {
-          controller.close();
-        } catch {
-          // already closed
-        }
+    let message = SERVICE_BUSY_MESSAGE;
+    let status = 500;
+
+    if (err instanceof GeminiError) {
+      message = sanitizeUserError(err.message);
+      status = err.status ?? 503;
+    } else if (err instanceof ProduckError) {
+      message = sanitizeUserError(err.message);
+      status = err.status ?? 503;
+    } else if (err instanceof Error) {
+      const lower = err.message.toLowerCase();
+      if (/502|503|504|timeout|timed out|busy|network|failed/.test(lower)) {
+        message = SERVICE_BUSY_MESSAGE;
+        status = 503;
+      } else {
+        message = sanitizeUserError(err.message);
       }
-    },
-  });
+    }
 
-  return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    },
-  });
+    return NextResponse.json({ error: message }, { status });
+  }
 }

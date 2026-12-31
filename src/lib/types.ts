@@ -1,3 +1,5 @@
+import type { Category } from "./categories";
+
 export type ResearchMode = "quick" | "deep";
 
 export type StepStatus = "running" | "success" | "warning" | "error";
@@ -28,6 +30,7 @@ export interface SourceItem {
   provider: string;
   snippet?: string;
   publishedAt?: string;
+  relevance?: number;
 }
 
 export interface ReportSection {
@@ -41,9 +44,12 @@ export interface ResearchReport {
   id: string;
   question: string;
   mode: ResearchMode;
-  topicDomain: "general" | "finance" | "health" | "science" | "technology" | "business" | "news";
+  category: Category;
+  categoryAutoDetected: boolean;
+  topicDomain: string;
   title: string;
   disclaimer?: string | null;
+  shortAnswer: string;
   summary: string;
   sections: ReportSection[];
   followUpQuestions: string[];
@@ -57,11 +63,12 @@ export interface ResearchReport {
   partialFailures: string[];
   crossCheckNotes: string[];
   modelUsed: string;
+  language?: string;
   createdAt: string;
 }
 
 export interface ResearchPlan {
-  topicDomain: ResearchReport["topicDomain"];
+  category: Category;
   subQuestions: string[];
   apiIntents: {
     purpose: string;

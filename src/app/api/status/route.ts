@@ -10,6 +10,5 @@ export async function GET() {
   return NextResponse.json({
     produckConfigured: hasProduckKey(),
     geminiConfigured: gemini.configured,
-    geminiModel: gemini.model,
   });
 }

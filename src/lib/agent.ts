@@ -1,6 +1,14 @@
 import { randomUUID } from "node:crypto";
+import {
+  CATEGORIES,
+  type Category,
+  detectCategoryFallback,
+  getAdviceDisclaimer,
+  normalizeCategory,
+  scoreRelevance,
+} from "./categories";
 import { saveReportToDb } from "./db";
-import { dedupeSources, extractFactsAndSources } from "./extractors";
+import { extractFactsAndSources, rankAndFilterSources } from "./extractors";
 import { generateGeminiJson } from "./gemini";
 import { produckExecuteCode, produckSearchCode } from "./produck";
 import type {
@@ -34,37 +42,16 @@ function makeEvent(
   };
 }
 
-function detectFallbackDomain(question: string): ResearchReport["topicDomain"] {
-  const q = question.toLowerCase();
-  if (/\b(health|medical|medicine|symptom|disease|vaccine|drug|diet|mental health|clinical|cancer|diabetes|heart)\b/.test(q)) {
-    return "health";
+function clampToWordLimit(text: string, maxWords = 80): string {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  const words = cleaned.split(" ");
+  if (words.length <= maxWords) return cleaned;
+  const sliced = words.slice(0, maxWords).join(" ");
+  const lastPeriod = Math.max(sliced.lastIndexOf("."), sliced.lastIndexOf("!"), sliced.lastIndexOf("?"));
+  if (lastPeriod > sliced.length * 0.5) {
+    return sliced.slice(0, lastPeriod + 1);
   }
-  if (/\b(stock|share|invest|crypto|bitcoin|ethereum|inflation|currency|fx|forex|gdp|revenue|earnings|market cap|bond|etf|defi|finance|financial)\b/.test(q)) {
-    return "finance";
-  }
-  if (/\b(paper|study|research|science|physics|biology|chemistry|climate|quantum|space|nasa|genome)\b/.test(q)) {
-    return "science";
-  }
-  if (/\b(ai|llm|software|chip|semiconductor|cloud|cybersecurity|programming|startup|tech|robotics|open source)\b/.test(q)) {
-    return "technology";
-  }
-  if (/\b(company|business|strategy|competitor|market size|funding|acquisition|industry|enterprise|saas)\b/.test(q)) {
-    return "business";
-  }
-  if (/\b(news|latest|today|recent|headline|announcement|update|this week)\b/.test(q)) {
-    return "news";
-  }
-  return "general";
-}
-
-function buildDisclaimer(domain: ResearchReport["topicDomain"]): string | null {
-  if (domain === "health") {
-    return "Health Disclaimer: This report is for informational and research purposes only and is not medical advice, diagnosis, or treatment. Always consult a qualified healthcare professional before making health decisions.";
-  }
-  if (domain === "finance") {
-    return "Finance Disclaimer: This report is for informational and research purposes only and is not financial, investment, tax, or legal advice. Markets carry risk; consult a licensed financial advisor before making investment decisions.";
-  }
-  return null;
+  return `${sliced.replace(/[,;:\s]+$/, "")}.`;
 }
 
 function extractTicker(question: string): string | null {
@@ -103,6 +90,26 @@ function guessWikiTitle(question: string): string {
   return cleaned.split(/\s+/).slice(0, 4).join(" ");
 }
 
+function isRouteRelevantToQuestion(route: DiscoveredRoute, question: string): boolean {
+  const q = question.toLowerCase();
+  if (route.providerId === "hackernews") {
+    return /\b(hacker news|hn|startup|tech news|developer news|trending tech|programming)\b/.test(q);
+  }
+  if (route.providerId === "defillama") {
+    return /\b(defi|tvl|crypto|ethereum|solana|blockchain|protocol|web3)\b/.test(q);
+  }
+  if (route.providerId === "coingecko") {
+    return /\b(crypto|bitcoin|btc|ethereum|eth|solana|sol|coin|token)\b/.test(q);
+  }
+  if (route.providerId === "frankfurter") {
+    return /\b(currency|exchange rate|forex|fx|usd|eur|inr|gbp|jpy|dollar|rupee|euro)\b/.test(q);
+  }
+  if (route.providerId === "finnhub" || route.providerId === "twelve-data") {
+    return extractTicker(question) !== null;
+  }
+  return true;
+}
+
 function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: string): {
   route_id: string;
   query?: Record<string, string>;
@@ -115,8 +122,8 @@ function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: s
     return {
       route_id: routeId,
       body: {
-        query: `${question} ${purpose}`.slice(0, 220).trim(),
-        max_results: 5,
+        query: question.slice(0, 240).trim(),
+        max_results: 6,
         include_answer: true,
       },
     };
@@ -125,7 +132,7 @@ function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: s
     return {
       route_id: routeId,
       body: {
-        query: question,
+        query: `${question} ${purpose}`.slice(0, 240).trim(),
         numResults: 5,
       },
     };
@@ -187,9 +194,10 @@ function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: s
 export async function runResearchAgent(params: {
   question: string;
   mode: ResearchMode;
+  optionalCategory?: string | null;
   emit: EmitFn;
 }): Promise<ResearchReport> {
-  const { question, mode } = params;
+  const { question, mode, optionalCategory } = params;
   const activity: ActivityEvent[] = [];
 
   const emit = (event: ActivityEvent) => {
@@ -197,77 +205,77 @@ export async function runResearchAgent(params: {
     params.emit(event);
   };
 
+  const userChoseCategory = Boolean(optionalCategory && optionalCategory.trim() && optionalCategory !== "auto");
+
   // 1. Understand & Plan via Gemini
   emit(
     makeEvent("understand", "running", "Understanding your question", {
-      detail: `Mode: ${mode === "deep" ? "Deep Research" : "Quick Answer"}`,
+      detail: `Mode: ${mode === "deep" ? "Deep Research" : "Quick Answer"}${
+        userChoseCategory ? ` · Category: ${optionalCategory}` : " · Auto-detecting category"
+      }`,
     })
   );
 
   const maxIntents = mode === "deep" ? 4 : 2;
-  const planSystem = `You are a careful research planner for a Universal Research Agent.
-Return ONLY valid JSON matching this schema:
+  const planSystem = `You are a research planner for a Universal Research Agent.
+Pick the single best category from this EXACT list:
+${CATEGORIES.join(", ")}
+
+Return ONLY valid JSON:
 {
-  "topicDomain": "general" | "finance" | "health" | "science" | "technology" | "business" | "news",
+  "category": string (one exact value from the list above),
   "subQuestions": string[],
   "apiIntents": [
-    {
-      "purpose": string,
-      "searchQuery": string,
-      "preferredHint": string
-    }
+    { "purpose": string, "searchQuery": string }
   ],
   "reportSectionTitles": string[]
 }
 Rules:
-- Generate ${mode === "deep" ? "3 to 4" : "2"} diverse apiIntents covering real-time web info plus domain-appropriate sources (e.g. scholarly papers for science/health, financial quotes/FX/crypto for finance, tech news for technology/news, encyclopedia/legal entity for business/general).
-- For reportSectionTitles, pick 4 to 6 section titles adapted to the topic (covering Summary, Key Findings, Developments, Opportunities, Challenges, and Next Steps where appropriate).
+- Generate ${mode === "deep" ? "3 to 4" : "2"} relevant apiIntents (prefer web search first; add scholarly papers for Science/Healthcare/Law, finance APIs only for Finance & Economics questions with tickers/crypto/FX).
 - Never invent URLs or data.`;
-
-  const planPrompt = `User question: "${question}"
-Research mode: ${mode}
-Plan the research and return the JSON object.`;
 
   const { data: planRaw, model: modelUsed } = await generateGeminiJson<ResearchPlan>({
     systemInstruction: planSystem,
-    prompt: planPrompt,
+    prompt: `Question: "${question}"
+Mode: ${mode}
+${userChoseCategory ? `User selected category: "${optionalCategory}"` : "Auto-detect the best category."}`,
     temperature: 0.2,
   });
 
+  const resolvedCategory: Category = userChoseCategory
+    ? normalizeCategory(optionalCategory)
+    : normalizeCategory(planRaw.category || detectCategoryFallback(question));
+
   const plan: ResearchPlan = {
-    topicDomain: planRaw.topicDomain || detectFallbackDomain(question),
+    category: resolvedCategory,
     subQuestions: Array.isArray(planRaw.subQuestions) ? planRaw.subQuestions.slice(0, 6) : [question],
-    apiIntents: Array.isArray(planRaw.apiIntents) && planRaw.apiIntents.length > 0
-      ? planRaw.apiIntents.slice(0, maxIntents)
-      : [
-          { purpose: "Web search for current sources", searchQuery: "web search current articles" },
-          ...(mode === "deep"
-            ? [{ purpose: "Scholarly papers and research", searchQuery: "scholarly research works papers" }]
-            : []),
-        ],
-    reportSectionTitles: Array.isArray(planRaw.reportSectionTitles) && planRaw.reportSectionTitles.length >= 3
-      ? planRaw.reportSectionTitles.slice(0, 6)
-      : [
-          "Executive Summary",
-          "Key Findings",
-          "Recent Developments",
-          "Opportunities",
-          "Challenges & Risks",
-          "Next Steps",
-        ],
+    apiIntents:
+      Array.isArray(planRaw.apiIntents) && planRaw.apiIntents.length > 0
+        ? planRaw.apiIntents.slice(0, maxIntents)
+        : [{ purpose: "Web search for accurate sources", searchQuery: "web search articles" }],
+    reportSectionTitles:
+      Array.isArray(planRaw.reportSectionTitles) && planRaw.reportSectionTitles.length >= 3
+        ? planRaw.reportSectionTitles.slice(0, 6)
+        : [
+            "Summary",
+            "Key Findings",
+            "Recent Developments",
+            "Opportunities",
+            "Challenges & Risks",
+            "Next Steps",
+          ],
   };
 
   emit(
-    makeEvent("plan", "success", `Planned ${plan.apiIntents.length} research angle(s)`, {
-      detail: `Domain: ${plan.topicDomain} · Sub-questions: ${plan.subQuestions.length}`,
+    makeEvent("plan", "success", `Category: ${resolvedCategory}`, {
+      detail: `Planned ${plan.apiIntents.length} search angle(s)`,
       api: `Gemini (${modelUsed})`,
     })
   );
 
   // 2. Discover routes via Produck /api/v1/search/code
   emit(
-    makeEvent("discover", "running", "Searching Produck for the best APIs", {
-      detail: plan.apiIntents.map((i) => i.purpose).join(" · "),
+    makeEvent("discover", "running", "Searching Produck for relevant APIs", {
       api: "POST /api/v1/search/code",
     })
   );
@@ -292,11 +300,9 @@ Plan the research and return the JSON object.`;
     ]);
     for (const intent of intents) {
       const res = await produck.search(intent.searchQuery, { limit: 4 });
-      const providers = res.providers || [];
-      for (const p of providers) {
+      for (const p of (res.providers || [])) {
         const routeSearch = await produck.search(intent.searchQuery, { provider: p.id, limit: 3 });
-        const candidates = routeSearch.candidates || [];
-        const usable = candidates.find(
+        const usable = (routeSearch.candidates || []).find(
           (c) => (c.auth_status === "public" || c.auth_status === "instant") && supported.has(c.routeId) && !seenRoutes.has(c.routeId)
         );
         if (usable) {
@@ -318,41 +324,38 @@ Plan the research and return the JSON object.`;
   }`;
 
   const discoveredEnv = await produckSearchCode<DiscoveredRoute[]>(discoveryCode);
-  const discovered: DiscoveredRoute[] = Array.isArray(discoveredEnv.result) ? discoveredEnv.result : [];
+  let discovered: DiscoveredRoute[] = (Array.isArray(discoveredEnv.result) ? discoveredEnv.result : []).filter(
+    (r) => isRouteRelevantToQuestion(r, question)
+  );
 
-  // Ensure at least one web search route is included if discovery returned sparse results
-  const ensureWebFallback = async () => {
-    if (!discovered.some((d) => d.providerId === "tavily" || d.providerId === "exa")) {
-      const extraEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
-        const out = [];
-        for (const p of ["tavily", "exa"]) {
-          const r = await produck.search("search web", { provider: p, limit: 3 });
-          const c = (r.candidates || []).find((x) => x.routeId === p + ":post:/search" && (x.auth_status === "instant" || x.auth_status === "public"));
-          if (c) out.push({
-            routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
-            summary: c.summary || c.providerId, authStatus: c.auth_status, purpose: "Current web search"
-          });
-        }
-        return out;
-      }`);
-      if (Array.isArray(extraEnv.result) && extraEnv.result.length > 0) {
-        discovered.unshift(extraEnv.result[0]);
+  // Always include at least one focused web search route (Tavily/Exa) for relevant citations
+  if (!discovered.some((d) => d.providerId === "tavily" || d.providerId === "exa")) {
+    const webEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
+      const out = [];
+      for (const p of ["tavily", "exa"]) {
+        const r = await produck.search("web search", { provider: p, limit: 3 });
+        const c = (r.candidates || []).find(
+          (x) => x.routeId === p + ":post:/search" && (x.auth_status === "instant" || x.auth_status === "public")
+        );
+        if (c) out.push({
+          routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
+          summary: c.summary || c.providerId, authStatus: c.auth_status, purpose: "Current web search"
+        });
       }
+      return out;
+    }`);
+    if (Array.isArray(webEnv.result) && webEnv.result.length > 0) {
+      discovered.unshift(webEnv.result[0]);
     }
-  };
-
-  if (discovered.length === 0 || !discovered.some((d) => d.providerId === "tavily" || d.providerId === "exa")) {
-    await ensureWebFallback();
   }
 
-  // In Deep Research mode, also discover OpenAlex/Wikipedia/HackerNews dynamically if relevant and missing
+  // In Deep Research mode, add scholarly/reference source if room
   if (mode === "deep" && discovered.length < 3) {
-    const deepExtras = await produckSearchCode<DiscoveredRoute[]>(`async () => {
+    const extraEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
       const wants = [];
       for (const [p, q, rid, purpose] of [
         ["openalex", "works research papers", "openalex:get:/works", "Scholarly literature"],
-        ["wikipedia", "article summary", "wikipedia:get:/page/summary/{title}", "Encyclopedia context"],
-        ["exa", "search web", "exa:post:/search", "Cross-check web search"]
+        ["exa", "web search", "exa:post:/search", "Cross-check web search"]
       ]) {
         const r = await produck.search(q, { provider: p, limit: 3 });
         const c = (r.candidates || []).find((x) => x.routeId === rid && (x.auth_status === "public" || x.auth_status === "instant"));
@@ -363,7 +366,7 @@ Plan the research and return the JSON object.`;
       }
       return wants;
     }`);
-    for (const item of deepExtras.result || []) {
+    for (const item of extraEnv.result || []) {
       if (!discovered.some((d) => d.routeId === item.routeId)) {
         discovered.push(item);
       }
@@ -374,11 +377,11 @@ Plan the research and return the JSON object.`;
   const selectedRoutes = discovered.slice(0, maxExec);
 
   if (selectedRoutes.length === 0) {
-    throw new Error("Produck did not return any usable public or instant API routes for this question.");
+    throw new Error("Produck did not return any usable API routes for this question.");
   }
 
   emit(
-    makeEvent("discover", "success", `Selected ${selectedRoutes.length} API route(s) via Produck`, {
+    makeEvent("discover", "success", `Selected ${selectedRoutes.length} route(s)`, {
       detail: selectedRoutes.map((r) => `${r.routeId} (${r.authStatus})`).join(", "),
       api: "POST /api/v1/search/code",
       latencyMs: Date.now() - discoverStart,
@@ -394,15 +397,11 @@ Plan the research and return the JSON object.`;
   for (const route of selectedRoutes) {
     const spec = buildExecutionSpec(route, question, route.purpose);
     if (!spec) {
-      const note = `Skipped ${route.routeId}: missing required parameter (for example, a stock ticker) for this question.`;
-      partialFailures.push(note);
-      emit(makeEvent("execute", "warning", `Skipped ${route.routeId}`, { detail: note, api: route.routeId }));
       continue;
     }
 
     emit(
       makeEvent("execute", "running", `Calling ${route.providerId}`, {
-        detail: route.purpose,
         api: route.routeId,
       })
     );
@@ -445,13 +444,7 @@ Plan the research and return the JSON object.`;
           extractedFacts: [],
           sources: [],
         });
-        emit(
-          makeEvent("execute", "error", `${route.providerId} failed`, {
-            detail: msg,
-            api: route.routeId,
-            latencyMs,
-          })
-        );
+        emit(makeEvent("execute", "error", `${route.providerId} failed`, { detail: msg, api: route.routeId, latencyMs }));
         continue;
       }
 
@@ -471,7 +464,7 @@ Plan the research and return the JSON object.`;
 
       emit(
         makeEvent("execute", "success", `${route.providerId} succeeded`, {
-          detail: `Collected ${facts.length} fact(s), ${sources.length} source link(s)`,
+          detail: `${facts.length} facts, ${sources.length} URLs`,
           api: route.routeId,
           latencyMs,
         })
@@ -490,95 +483,124 @@ Plan the research and return the JSON object.`;
         extractedFacts: [],
         sources: [],
       });
-      emit(
-        makeEvent("execute", "error", `${route.providerId} failed`, {
-          detail: msg,
-          api: route.routeId,
-          latencyMs,
-        })
-      );
+      emit(makeEvent("execute", "error", `${route.providerId} failed`, { detail: msg, api: route.routeId, latencyMs }));
     }
   }
 
-  const dedupedSources = dedupeSources(allSources);
+  const maxSources = mode === "deep" ? 8 : 3;
+  const relevantSources = rankAndFilterSources(allSources, question, scoreRelevance, maxSources);
   const successfulCount = gathered.filter((g) => g.status === "success").length;
 
   if (successfulCount === 0) {
     throw new Error(
-      `All Produck API calls failed (${partialFailures.join("; ") || "no data returned"}). Check your Produck key or try rephrasing the question.`
+      `All Produck API calls failed (${partialFailures.join("; ") || "no data returned"}).`
     );
   }
 
-  // 4. Analyse, cross-check & write adapted report with Gemini
+  // 4. Write SHORT answer (default) or FULL report (Deep Research only)
   emit(
-    makeEvent("analyse", "running", "Analysing and cross-checking evidence", {
-      detail: `Synthesizing ${allFacts.length} facts from ${successfulCount} working API(s) and ${dedupedSources.length} unique URL(s)`,
+    makeEvent("analyse", "running", mode === "deep" ? "Cross-checking & writing detailed report" : "Writing concise answer", {
       api: `Gemini (${modelUsed})`,
     })
   );
 
-  const reportSystem = `You are the Universal Research Agent writer.
-Your job is to analyse and cross-check ONLY the provided API evidence and write a clear, accurate, well-structured report.
+  let shortAnswer = "";
+  let title = question;
+  let summary = "";
+  let sections: ReportSection[] = [];
+  let crossCheckNotes: string[] = [];
+  let followUpQuestions: string[] = [];
 
-STRICT GROUNDING RULES:
-1. NEVER invent facts, statistics, quotes, dates, or URLs.
-2. Only reference information supported by the provided EVIDENCE. If evidence is limited or sources disagree, say so explicitly in crossCheckNotes and the relevant section.
-3. Return ONLY valid JSON matching this exact schema:
+  if (mode === "quick") {
+    const quickSystem = `You are a concise, accurate Universal Research Agent answering in the "${resolvedCategory}" category.
+STRICT RULES:
+1. Answer directly in 2 to 4 short sentences, STRICTLY under 80 words total.
+2. NO headings, NO markdown, NO bullet lists, NO long summaries.
+3. ONLY use facts present in the EVIDENCE. Never invent facts, numbers, or URLs.
+4. Return ONLY valid JSON:
+{
+  "shortAnswer": string,
+  "followUpQuestions": string[] (2 to 3 short questions)
+}`;
+
+    const quickPrompt = `Question: "${question}"
+Category: ${resolvedCategory}
+
+EVIDENCE:
+${allFacts.slice(0, 20).join("\n")}
+
+Answer directly in 2 to 4 sentences (under 80 words).`;
+
+    const { data } = await generateGeminiJson<{
+      shortAnswer: string;
+      followUpQuestions?: string[];
+    }>({
+      systemInstruction: quickSystem,
+      prompt: quickPrompt,
+      temperature: 0.2,
+    });
+
+    shortAnswer = clampToWordLimit(data.shortAnswer || "No concise answer could be generated from the retrieved sources.", 80);
+    summary = shortAnswer;
+    followUpQuestions = Array.isArray(data.followUpQuestions) ? data.followUpQuestions.slice(0, 3) : [];
+  } else {
+    const deepSystem = `You are the Universal Research Agent writing a detailed Deep Research report in the "${resolvedCategory}" category.
+STRICT RULES:
+1. NEVER invent facts, statistics, dates, or URLs.
+2. Use ONLY the provided EVIDENCE. Note any gaps or disagreements in crossCheckNotes.
+3. Return ONLY valid JSON:
 {
   "title": string,
+  "shortAnswer": string (2-3 sentences, under 80 words),
   "summary": string,
   "sections": [
-    {
-      "heading": string,
-      "body": string,
-      "bullets": string[]
-    }
+    { "heading": string, "body": string, "bullets": string[] }
   ],
   "crossCheckNotes": string[],
-  "followUpQuestions": string[]
-}
-4. Adapt the section headings to the topic (use the planned headings as a guide; typically 4-6 sections covering Summary/Overview, Key Findings, Developments, Opportunities, Challenges, and Next Steps).
-5. In "followUpQuestions", return 3 to 4 concrete, helpful follow-up questions the user could ask next.`;
+  "followUpQuestions": string[] (3 to 4 questions)
+}`;
 
-  const reportPrompt = `Question: "${question}"
-Mode: ${mode}
-Detected domain: ${plan.topicDomain}
-Suggested section headings: ${JSON.stringify(plan.reportSectionTitles)}
-Partial API failures: ${JSON.stringify(partialFailures)}
+    const deepPrompt = `Question: "${question}"
+Category: ${resolvedCategory}
+Suggested headings: ${JSON.stringify(plan.reportSectionTitles)}
+Partial failures: ${JSON.stringify(partialFailures)}
 
-EVIDENCE FROM LIVE PRODUCK APIS:
+EVIDENCE:
 ${allFacts.slice(0, 40).join("\n")}
 
-AVAILABLE SOURCE URLS (ONLY these URLs exist):
-${dedupedSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n") || "(none returned directly as URLs)"}
+RELEVANT SOURCE URLS:
+${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n") || "(none)"}`;
 
-Write the grounded JSON report now.`;
+    const { data } = await generateGeminiJson<{
+      title: string;
+      shortAnswer: string;
+      summary: string;
+      sections: Array<{ heading: string; body: string; bullets?: string[] }>;
+      crossCheckNotes?: string[];
+      followUpQuestions?: string[];
+    }>({
+      systemInstruction: deepSystem,
+      prompt: deepPrompt,
+      temperature: 0.25,
+    });
 
-  const { data: synthesized } = await generateGeminiJson<{
-    title: string;
-    summary: string;
-    sections: Array<{ heading: string; body: string; bullets?: string[] }>;
-    crossCheckNotes?: string[];
-    followUpQuestions?: string[];
-  }>({
-    systemInstruction: reportSystem,
-    prompt: reportPrompt,
-    temperature: 0.25,
-  });
-
-  emit(
-    makeEvent("report", "success", "Report generated and saved", {
-      detail: `${synthesized.sections?.length ?? 0} sections · ${dedupedSources.length} verified source URL(s)`,
-      api: `Gemini (${modelUsed})`,
-    })
-  );
-
-  const sections: ReportSection[] = (Array.isArray(synthesized.sections) ? synthesized.sections : []).map(
-    (s, idx) => ({
+    title = data.title || question;
+    shortAnswer = clampToWordLimit(data.shortAnswer || data.summary || "", 80);
+    summary = data.summary || shortAnswer;
+    sections = (Array.isArray(data.sections) ? data.sections : []).map((s, idx) => ({
       id: `sec-${idx + 1}`,
       heading: s.heading || `Section ${idx + 1}`,
       body: s.body || "",
       bullets: Array.isArray(s.bullets) ? s.bullets.filter((b) => typeof b === "string" && b.trim()) : [],
+    }));
+    crossCheckNotes = Array.isArray(data.crossCheckNotes) ? data.crossCheckNotes : [];
+    followUpQuestions = Array.isArray(data.followUpQuestions) ? data.followUpQuestions.slice(0, 4) : [];
+  }
+
+  emit(
+    makeEvent("report", "success", mode === "deep" ? "Detailed report ready" : "Short answer ready", {
+      detail: `${relevantSources.length} relevant source(s)`,
+      api: `Gemini (${modelUsed})`,
     })
   );
 
@@ -586,15 +608,16 @@ Write the grounded JSON report now.`;
     id: randomUUID(),
     question,
     mode,
-    topicDomain: plan.topicDomain,
-    title: synthesized.title || question,
-    disclaimer: buildDisclaimer(plan.topicDomain),
-    summary: synthesized.summary || "",
+    category: resolvedCategory,
+    categoryAutoDetected: !userChoseCategory,
+    topicDomain: resolvedCategory.toLowerCase(),
+    title,
+    disclaimer: getAdviceDisclaimer(resolvedCategory),
+    shortAnswer,
+    summary,
     sections,
-    followUpQuestions: Array.isArray(synthesized.followUpQuestions)
-      ? synthesized.followUpQuestions.slice(0, 4)
-      : [],
-    sources: dedupedSources,
+    followUpQuestions,
+    sources: relevantSources,
     apisUsed: gathered.map((g) => ({
       routeId: g.routeId,
       provider: g.providerId,
@@ -602,18 +625,13 @@ Write the grounded JSON report now.`;
       note: g.error || `${g.extractedFacts.length} facts in ${g.latencyMs}ms`,
     })),
     partialFailures,
-    crossCheckNotes: Array.isArray(synthesized.crossCheckNotes) ? synthesized.crossCheckNotes : [],
+    crossCheckNotes,
     modelUsed,
     createdAt: new Date().toISOString(),
   };
 
   saveReportToDb(report, activity);
-
-  emit(
-    makeEvent("done", "success", "Research complete", {
-      detail: `Saved to local SQLite database (report ID: ${report.id.slice(0, 8)})`,
-    })
-  );
+  emit(makeEvent("done", "success", "Done"));
 
   return report;
 }

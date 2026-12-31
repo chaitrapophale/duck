@@ -19,8 +19,10 @@ interface ProduckEnvelope<T> {
   latency_ms?: number;
 }
 
-const DEFAULT_TIMEOUT_MS = 25_000;
+export const SERVICE_BUSY_MESSAGE = "The search service is busy. Please try again.";
+const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_RETRIES = 3;
+const RETRY_DELAY_MS = 800;
 
 function getProduckConfig() {
   const apiKey = process.env.PRODUCK_API_KEY?.trim() ?? "";
@@ -30,15 +32,19 @@ function getProduckConfig() {
   );
   if (!apiKey) {
     throw new ProduckError(
-      "PRODUCK_API_KEY is missing in .env. Add your Produck API key and restart the server.",
+      "Search service is not configured yet. Please add your key in .env and restart the server.",
       { code: "AUTH_MISSING", retryable: false, status: 401 }
     );
   }
   return { apiKey, baseUrl };
 }
 
+function isBusyStatus(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
 function isTransientStatus(status: number): boolean {
-  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+  return isBusyStatus(status) || status === 500;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -48,9 +54,9 @@ function sleep(ms: number): Promise<void> {
 async function postProduck<T>(endpoint: "/search/code" | "/execute", code: string): Promise<ProduckEnvelope<T>> {
   const { apiKey, baseUrl } = getProduckConfig();
   const url = `${baseUrl}${endpoint}`;
-  let lastError: unknown;
+  let lastError: ProduckError | null = null;
 
-  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
 
@@ -69,37 +75,47 @@ async function postProduck<T>(endpoint: "/search/code" | "/execute", code: strin
       clearTimeout(timer);
 
       if (response.status === 401 || response.status === 403) {
+        console.error(`[Produck] Auth error HTTP ${response.status} on ${endpoint}`);
         throw new ProduckError(
-          `Produck authentication failed (HTTP ${response.status}). Check that PRODUCK_API_KEY in .env is valid and active.`,
+          "Search service authentication failed. Please check your key in .env.",
           { status: response.status, code: "AUTH_INVALID", retryable: false }
         );
       }
 
       if (!response.ok) {
-        const text = await response.text().catch(() => "");
-        const shortText = text.slice(0, 220).replace(/\s+/g, " ").trim();
+        const rawText = await response.text().catch(() => "");
+        const shortLog = rawText.replace(/\s+/g, " ").trim().slice(0, 200);
+        console.warn(`[Produck] ${endpoint} attempt ${attempt}/${MAX_RETRIES + 1} HTTP ${response.status}: ${shortLog}`);
+
         const retryable = isTransientStatus(response.status);
+        const busy = isBusyStatus(response.status);
         const err = new ProduckError(
-          `Produck ${endpoint} returned HTTP ${response.status}${shortText ? `: ${shortText}` : ""}`,
-          { status: response.status, code: retryable ? "TRANSIENT_HTTP" : "HTTP_ERROR", retryable }
+          busy ? SERVICE_BUSY_MESSAGE : "The search service encountered an error. Please try again.",
+          { status: response.status, code: busy ? "SERVICE_BUSY" : "HTTP_ERROR", retryable }
         );
-        if (!retryable || attempt === MAX_RETRIES) throw err;
+
+        if (!retryable || attempt > MAX_RETRIES) {
+          throw err;
+        }
         lastError = err;
-        await sleep(600 * Math.pow(2, attempt - 1));
+        await sleep(RETRY_DELAY_MS * attempt);
         continue;
       }
 
       const data = (await response.json()) as ProduckEnvelope<T>;
       if (data.error) {
         const errMsg = String(data.error);
-        const retryable = /timeout|temporar|rate.?limit|503|502|504/i.test(errMsg);
-        const err = new ProduckError(`Produck ${endpoint} error: ${errMsg}`, {
-          code: "PRODUCK_RUNTIME_ERROR",
-          retryable,
-        });
-        if (!retryable || attempt === MAX_RETRIES) throw err;
+        console.warn(`[Produck] ${endpoint} attempt ${attempt}/${MAX_RETRIES + 1} runtime error: ${errMsg}`);
+        const retryable = /timeout|temporar|rate.?limit|502|503|504|busy/i.test(errMsg);
+        const err = new ProduckError(
+          retryable ? SERVICE_BUSY_MESSAGE : "The search service could not complete this request. Please try again.",
+          { code: retryable ? "SERVICE_BUSY" : "PRODUCK_RUNTIME_ERROR", retryable }
+        );
+        if (!retryable || attempt > MAX_RETRIES) {
+          throw err;
+        }
         lastError = err;
-        await sleep(600 * Math.pow(2, attempt - 1));
+        await sleep(RETRY_DELAY_MS * attempt);
         continue;
       }
 
@@ -111,25 +127,24 @@ async function postProduck<T>(endpoint: "/search/code" | "/execute", code: strin
       }
 
       const isAbort = err instanceof Error && err.name === "AbortError";
-      const msg = isAbort
-        ? `Produck ${endpoint} timed out after ${DEFAULT_TIMEOUT_MS / 1000}s.`
-        : err instanceof Error
-        ? err.message
-        : String(err);
+      const logMsg = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[Produck] ${endpoint} attempt ${attempt}/${MAX_RETRIES + 1} ${isAbort ? "timed out" : "failed"}: ${logMsg}`
+      );
 
-      lastError = new ProduckError(msg, {
+      lastError = new ProduckError(SERVICE_BUSY_MESSAGE, {
         code: isAbort ? "TIMEOUT" : "NETWORK_ERROR",
         retryable: true,
       });
 
-      if (attempt === MAX_RETRIES) {
+      if (attempt > MAX_RETRIES) {
         throw lastError;
       }
-      await sleep(600 * Math.pow(2, attempt - 1));
+      await sleep(RETRY_DELAY_MS * attempt);
     }
   }
 
-  throw lastError instanceof Error ? lastError : new ProduckError("Produck request failed.");
+  throw lastError ?? new ProduckError(SERVICE_BUSY_MESSAGE, { code: "SERVICE_BUSY", retryable: true });
 }
 
 export async function produckSearchCode<T>(code: string): Promise<ProduckEnvelope<T>> {
