@@ -4,10 +4,15 @@ import { useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
+  Bell,
+  Bookmark,
   Compass,
+  History,
   LogOut,
   Menu,
   Plus,
+  Settings,
+  User,
   X,
 } from "lucide-react";
 
@@ -19,6 +24,11 @@ export interface ShellUser {
 
 const SIDEBAR_LINKS = [
   { href: "/", label: "New Research", icon: Plus },
+  { href: "/history", label: "History", icon: History },
+  { href: "/saved", label: "Saved", icon: Bookmark },
+  { href: "/notifications", label: "Notifications", icon: Bell },
+  { href: "/profile", label: "Profile", icon: User },
+  { href: "/settings", label: "Settings", icon: Settings },
 ];
 
 export function AppShell({
@@ -146,13 +156,13 @@ export function AppShell({
   return (
     <div className="flex min-h-screen bg-[#FFF4D2] text-[#5B1A03]">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-64 shrink-0 border-r border-[#EED49B] bg-[#FFF9E6] lg:block lg:sticky lg:top-0 lg:h-screen">
+      <aside className="hidden w-64 shrink-0 border-r border-[#EED49B] bg-[#FFF9E6] lg:block lg:sticky lg:top-0 lg:h-screen print:hidden">
         {sidebarContent}
       </aside>
 
       {/* Mobile Drawer */}
       {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex lg:hidden">
+        <div className="fixed inset-0 z-50 flex lg:hidden print:hidden">
           <div
             className="fixed inset-0 bg-[#5B1A03]/25 backdrop-blur-[1px]"
             onClick={() => setMobileOpen(false)}
@@ -165,7 +175,7 @@ export function AppShell({
 
       {/* Main Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#EED49B] bg-[#FFF4D2]/95 px-4 py-3 backdrop-blur-sm lg:hidden">
+        <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#EED49B] bg-[#FFF4D2]/95 px-4 py-3 backdrop-blur-sm lg:hidden print:hidden">
           <button
             type="button"
             onClick={() => setMobileOpen(true)}

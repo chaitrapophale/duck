@@ -11,15 +11,19 @@ import { getDb } from "./db";
 export const SESSION_COOKIE_NAME = "ura_session";
 const SESSION_TTL_DAYS = 30;
 
+export interface UserPreferences {
+  defaultMode?: "quick" | "deep";
+  answerStyle?: "simple" | "expert";
+  language?: string;
+  notificationsEnabled?: boolean;
+}
+
 export interface PublicUser {
   id: string;
   name: string;
   email: string;
   interests: string[];
-  preferences: {
-    defaultMode?: "quick" | "deep";
-    answerStyle?: "concise" | "balanced" | "detailed";
-  };
+  preferences: UserPreferences;
   onboarded: boolean;
   createdAt: string;
 }
@@ -57,18 +61,32 @@ export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+export function normalizePreferences(raw: unknown): UserPreferences {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const defaultMode = obj.defaultMode === "deep" ? "deep" : "quick";
+  const rawStyle = obj.answerStyle;
+  const answerStyle: "simple" | "expert" =
+    rawStyle === "expert" || rawStyle === "detailed" ? "expert" : "simple";
+  const language =
+    typeof obj.language === "string" && obj.language.trim().length > 0
+      ? obj.language.trim()
+      : "English";
+  const notificationsEnabled = obj.notificationsEnabled !== false;
+  return { defaultMode, answerStyle, language, notificationsEnabled };
+}
+
 function rowToPublicUser(row: UserRow): PublicUser {
   let interests: string[] = [];
-  let preferences: PublicUser["preferences"] = {};
+  let preferences: UserPreferences = normalizePreferences({});
   try {
     interests = JSON.parse(row.interests_json || "[]");
   } catch {
     interests = [];
   }
   try {
-    preferences = JSON.parse(row.preferences_json || "{}");
+    preferences = normalizePreferences(JSON.parse(row.preferences_json || "{}"));
   } catch {
-    preferences = {};
+    preferences = normalizePreferences({});
   }
   return {
     id: row.id,

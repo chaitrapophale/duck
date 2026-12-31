@@ -5,11 +5,17 @@ import { createSessionCookie, createUser, findUserByEmail } from "@/lib/auth";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const SignupSchema = z.object({
-  name: z.string().trim().min(2, "Please enter your name (at least 2 characters).").max(80),
-  email: z.string().trim().email("Please enter a valid email address.").max(120),
-  password: z.string().min(8, "Password must be at least 8 characters.").max(128),
-});
+const SignupSchema = z
+  .object({
+    name: z.string().trim().min(2, "Please enter your name (at least 2 characters).").max(80),
+    email: z.string().trim().email("Please enter a valid email address.").max(120),
+    password: z.string().min(8, "Password must be at least 8 characters.").max(128),
+    confirmPassword: z.string().min(1, "Please confirm your password."),
+  })
+  .refine((d) => d.password === d.confirmPassword, {
+    message: "Passwords do not match.",
+    path: ["confirmPassword"],
+  });
 
 export async function POST(req: Request) {
   let parsed;

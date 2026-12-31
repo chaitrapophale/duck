@@ -31,9 +31,10 @@ function getProduckConfig() {
     ""
   );
   if (!apiKey) {
+    console.error("[Produck] PRODUCK_API_KEY is not configured.");
     throw new ProduckError(
-      "Search service is not configured yet. Please add your key in .env and restart the server.",
-      { code: "AUTH_MISSING", retryable: false, status: 401 }
+      "The search service is temporarily unavailable. Please try again later.",
+      { code: "AUTH_MISSING", retryable: false, status: 503 }
     );
   }
   return { apiKey, baseUrl };
@@ -77,7 +78,7 @@ async function postProduck<T>(endpoint: "/search/code" | "/execute", code: strin
       if (response.status === 401 || response.status === 403) {
         console.error(`[Produck] Auth error HTTP ${response.status} on ${endpoint}`);
         throw new ProduckError(
-          "Search service authentication failed. Please check your key in .env.",
+          "The search service is temporarily unavailable. Please try again later.",
           { status: response.status, code: "AUTH_INVALID", retryable: false }
         );
       }

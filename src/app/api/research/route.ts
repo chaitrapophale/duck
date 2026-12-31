@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { runResearchAgent } from "@/lib/agent";
 import { getCurrentUser } from "@/lib/auth";
+import { getDirectAccountOrSmallTalkReply } from "@/lib/directReply";
 import { GeminiError } from "@/lib/gemini";
 import { ProduckError, SERVICE_BUSY_MESSAGE } from "@/lib/produck";
 
@@ -9,13 +11,18 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const RequestSchema = z.object({
-  question: z.string().trim().min(3, "Please enter a question (at least 3 characters).").max(1000),
-  mode: z.enum(["quick", "deep"]).default("quick"),
+  question: z.string().trim().min(1, "Please enter a question.").max(1000),
+  mode: z.enum(["quick", "deep", "trends", "compare", "business", "factcheck"]).default("quick"),
   category: z.string().trim().max(60).optional().nullable(),
+  customTopic: z.string().trim().max(120).optional().nullable(),
+  depth: z.enum(["concise", "standard", "thorough"]).optional(),
+  dateRange: z.enum(["any", "day", "week", "month", "year"]).default("any"),
+  webSearch: z.boolean().default(true),
+  includePlan: z.boolean().default(false),
+  conversationContext: z.string().trim().max(2500).optional().nullable(),
 });
 
 function sanitizeUserError(message: string): string {
-  // Never leak raw HTML, API paths, or model names to users
   if (/<html|<body|<!doctype/i.test(message)) return SERVICE_BUSY_MESSAGE;
   if (/\/api\/v\d+|generativelanguage|gemini-\d/i.test(message)) return SERVICE_BUSY_MESSAGE;
   return message;
@@ -42,7 +49,55 @@ export async function POST(req: Request) {
     );
   }
 
-  const { question, mode, category } = parsed.data;
+  const {
+    question,
+    mode,
+    category,
+    customTopic,
+    depth,
+    dateRange,
+    webSearch,
+    includePlan,
+    conversationContext,
+  } = parsed.data;
+
+  // Answer personal account questions & small talk directly — NO web search, NO sources
+  const directText = getDirectAccountOrSmallTalkReply(question, user);
+  if (directText) {
+    console.log(`[Research] Direct reply for "${question.slice(0, 60)}" (no web search)`);
+    return NextResponse.json({
+      report: {
+        id: randomUUID(),
+        question,
+        mode: "quick",
+        category: "General Knowledge",
+        categoryAutoDetected: true,
+        title: question,
+        disclaimer: null,
+        shortAnswer: directText,
+        summary: directText,
+        verdict: null,
+        sections: [],
+        followUpQuestions: [],
+        sources: [],
+        crossCheckNotes: [],
+        planSteps: [],
+        simpleActivity: [],
+        webSearchUsed: false,
+        hasPartialFailures: false,
+        directReply: true,
+        createdAt: new Date().toISOString(),
+      },
+    });
+  }
+
+  if (question.length < 3) {
+    return NextResponse.json(
+      { error: "Please enter a question (at least 3 characters)." },
+      { status: 400 }
+    );
+  }
+
   console.log(`[Research] Starting (${mode}) "${question.slice(0, 100)}"`);
 
   try {
@@ -51,14 +106,21 @@ export async function POST(req: Request) {
       mode,
       userId: user.id,
       optionalCategory: category,
-      // Logs stay strictly in the server terminal — never streamed to UI
+      customTopic,
+      depth,
+      dateRange,
+      webSearch,
+      includePlan,
+      conversationContext,
+      answerStyle: user.preferences.answerStyle === "expert" ? "expert" : "simple",
+      language: user.preferences.language || "English",
+      notificationsEnabled: user.preferences.notificationsEnabled !== false,
       emit: (ev) => {
         const meta = [ev.api, typeof ev.latencyMs === "number" ? `${ev.latencyMs}ms` : ""].filter(Boolean).join(" · ");
         console.log(`[Research][${ev.stage}][${ev.status}] ${ev.title}${meta ? ` (${meta})` : ""}${ev.detail ? ` — ${ev.detail}` : ""}`);
       },
     });
 
-    // Strip internal API route IDs and model names before returning to browser
     const publicReport = {
       id: report.id,
       question: report.question,
@@ -69,10 +131,14 @@ export async function POST(req: Request) {
       disclaimer: report.disclaimer,
       shortAnswer: report.shortAnswer,
       summary: report.summary,
+      verdict: report.verdict ?? null,
       sections: report.sections,
       followUpQuestions: report.followUpQuestions,
       sources: report.sources,
       crossCheckNotes: report.crossCheckNotes,
+      planSteps: report.planSteps ?? [],
+      simpleActivity: report.simpleActivity ?? [],
+      webSearchUsed: report.webSearchUsed ?? webSearch,
       hasPartialFailures: report.partialFailures.length > 0,
       createdAt: report.createdAt,
     };

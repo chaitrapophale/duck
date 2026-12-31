@@ -7,15 +7,17 @@ import {
   normalizeCategory,
   scoreRelevance,
 } from "./categories";
-import { saveReportToDb } from "./db";
+import { getDb, saveReportToDb } from "./db";
 import { extractFactsAndSources, rankAndFilterSources } from "./extractors";
 import { generateGeminiJson } from "./gemini";
 import { produckExecuteCode, produckSearchCode } from "./produck";
 import type {
   ActivityEvent,
+  DateRangeFilter,
   DiscoveredRoute,
   GatheredSourceResult,
   ReportSection,
+  ResearchDepth,
   ResearchMode,
   ResearchPlan,
   ResearchReport,
@@ -110,41 +112,68 @@ function isRouteRelevantToQuestion(route: DiscoveredRoute, question: string): bo
   return true;
 }
 
-function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: string): {
+function getFromPublicationDate(dateRange: DateRangeFilter): string | null {
+  const now = new Date();
+  if (dateRange === "day") now.setDate(now.getDate() - 1);
+  else if (dateRange === "week") now.setDate(now.getDate() - 7);
+  else if (dateRange === "month") now.setMonth(now.getMonth() - 1);
+  else if (dateRange === "year") now.setFullYear(now.getFullYear() - 1);
+  else return null;
+  return now.toISOString().slice(0, 10);
+}
+
+function buildExecutionSpec(
+  route: DiscoveredRoute,
+  question: string,
+  purpose: string,
+  dateRange: DateRangeFilter = "any",
+  depth: ResearchDepth = "standard"
+): {
   route_id: string;
   query?: Record<string, string>;
   path_params?: Record<string, string>;
   body?: Record<string, unknown>;
 } | null {
   const { routeId, providerId, path } = route;
+  const maxWeb = depth === "thorough" ? 8 : depth === "concise" ? 4 : 6;
 
   if (providerId === "tavily" && path === "/search") {
+    const body: Record<string, unknown> = {
+      query: question.slice(0, 240).trim(),
+      max_results: maxWeb,
+      include_answer: true,
+    };
+    if (dateRange === "day" || dateRange === "week" || dateRange === "month" || dateRange === "year") {
+      body.time_range = dateRange;
+    }
     return {
       route_id: routeId,
-      body: {
-        query: question.slice(0, 240).trim(),
-        max_results: 6,
-        include_answer: true,
-      },
+      body,
     };
   }
   if (providerId === "exa" && path === "/search") {
+    const body: Record<string, unknown> = {
+      query: `${question} ${purpose}`.slice(0, 240).trim(),
+      numResults: maxWeb,
+    };
+    const fromDate = getFromPublicationDate(dateRange);
+    if (fromDate) body.startPublishedDate = `${fromDate}T00:00:00.000Z`;
     return {
       route_id: routeId,
-      body: {
-        query: `${question} ${purpose}`.slice(0, 240).trim(),
-        numResults: 5,
-      },
+      body,
     };
   }
   if (providerId === "openalex" && path === "/works") {
+    const query: Record<string, string> = {
+      search: question.slice(0, 140),
+      "per-page": String(depth === "thorough" ? 8 : 5),
+      sort: "relevance_score:desc",
+    };
+    const fromDate = getFromPublicationDate(dateRange);
+    if (fromDate) query.filter = `from_publication_date:${fromDate}`;
     return {
       route_id: routeId,
-      query: {
-        search: question.slice(0, 140),
-        "per-page": "5",
-        sort: "relevance_score:desc",
-      },
+      query,
     };
   }
   if (providerId === "wikipedia" && path === "/page/summary/{title}") {
@@ -196,10 +225,37 @@ export async function runResearchAgent(params: {
   mode: ResearchMode;
   userId: string;
   optionalCategory?: string | null;
+  customTopic?: string | null;
+  depth?: ResearchDepth;
+  dateRange?: DateRangeFilter;
+  webSearch?: boolean;
+  includePlan?: boolean;
+  conversationContext?: string | null;
+  answerStyle?: "simple" | "expert";
+  language?: string;
+  notificationsEnabled?: boolean;
   emit: EmitFn;
 }): Promise<ResearchReport> {
-  const { question, mode, userId, optionalCategory } = params;
+  const {
+    question,
+    mode,
+    userId,
+    optionalCategory,
+    customTopic,
+    depth = mode === "deep" || mode === "business" ? "thorough" : "standard",
+    dateRange = "any",
+    webSearch = true,
+    includePlan = false,
+    conversationContext,
+    answerStyle = "simple",
+    language = "English",
+    notificationsEnabled = true,
+  } = params;
+  const effectiveQuestion = customTopic?.trim()
+    ? `${question} (Topic focus: ${customTopic.trim()})`
+    : question;
   const activity: ActivityEvent[] = [];
+  const simpleActivity: string[] = [];
 
   const emit = (event: ActivityEvent) => {
     activity.push(event);
@@ -207,17 +263,17 @@ export async function runResearchAgent(params: {
   };
 
   const userChoseCategory = Boolean(optionalCategory && optionalCategory.trim() && optionalCategory !== "auto");
+  const isDetailedMode = mode !== "quick";
 
   // 1. Understand & Plan via Gemini
+  simpleActivity.push("Understood your question and planned what to check");
   emit(
     makeEvent("understand", "running", "Understanding your question", {
-      detail: `Mode: ${mode === "deep" ? "Deep Research" : "Quick Answer"}${
-        userChoseCategory ? ` · Category: ${optionalCategory}` : " · Auto-detecting category"
-      }`,
+      detail: `Mode: ${mode} · Depth: ${depth} · Date: ${dateRange} · Web: ${webSearch ? "on" : "off"}`,
     })
   );
 
-  const maxIntents = mode === "deep" ? 4 : 2;
+  const maxIntents = depth === "thorough" || isDetailedMode ? 4 : depth === "concise" ? 1 : 2;
   const planSystem = `You are a research planner for a Universal Research Agent.
 Pick the single best category from this EXACT list:
 ${CATEGORIES.join(", ")}
@@ -274,15 +330,22 @@ ${userChoseCategory ? `User selected category: "${optionalCategory}"` : "Auto-de
     })
   );
 
-  // 2. Discover routes via Produck /api/v1/search/code
-  emit(
-    makeEvent("discover", "running", "Searching Produck for relevant APIs", {
-      api: "POST /api/v1/search/code",
-    })
-  );
+  // If web search is toggled OFF, skip Produck calls and answer directly via Gemini (with NO fabricated sources)
+  const gathered: GatheredSourceResult[] = [];
+  const allSources: SourceItem[] = [];
+  const allFacts: string[] = [];
+  const partialFailures: string[] = [];
 
-  const discoverStart = Date.now();
-  const discoveryCode = `async () => {
+  if (webSearch) {
+    // 2. Discover routes via Produck /api/v1/search/code
+    emit(
+      makeEvent("discover", "running", "Searching Produck for relevant APIs", {
+        api: "POST /api/v1/search/code",
+      })
+    );
+
+    const discoverStart = Date.now();
+    const discoveryCode = `async () => {
     const intents = ${JSON.stringify(plan.apiIntents)};
     const picked = [];
     const seenRoutes = new Set();
@@ -324,117 +387,143 @@ ${userChoseCategory ? `User selected category: "${optionalCategory}"` : "Auto-de
     return picked;
   }`;
 
-  const discoveredEnv = await produckSearchCode<DiscoveredRoute[]>(discoveryCode);
-  let discovered: DiscoveredRoute[] = (Array.isArray(discoveredEnv.result) ? discoveredEnv.result : []).filter(
-    (r) => isRouteRelevantToQuestion(r, question)
-  );
+    const discoveredEnv = await produckSearchCode<DiscoveredRoute[]>(discoveryCode);
+    const discovered: DiscoveredRoute[] = (Array.isArray(discoveredEnv.result) ? discoveredEnv.result : []).filter(
+      (r) => isRouteRelevantToQuestion(r, effectiveQuestion)
+    );
 
-  // Always include at least one focused web search route (Tavily/Exa) for relevant citations
-  if (!discovered.some((d) => d.providerId === "tavily" || d.providerId === "exa")) {
-    const webEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
-      const out = [];
-      for (const p of ["tavily", "exa"]) {
-        const r = await produck.search("web search", { provider: p, limit: 3 });
-        const c = (r.candidates || []).find(
-          (x) => x.routeId === p + ":post:/search" && (x.auth_status === "instant" || x.auth_status === "public")
-        );
-        if (c) out.push({
-          routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
-          summary: c.summary || c.providerId, authStatus: c.auth_status, purpose: "Current web search"
-        });
-      }
-      return out;
-    }`);
-    if (Array.isArray(webEnv.result) && webEnv.result.length > 0) {
-      discovered.unshift(webEnv.result[0]);
-    }
-  }
-
-  // In Deep Research mode, add scholarly/reference source if room
-  if (mode === "deep" && discovered.length < 3) {
-    const extraEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
-      const wants = [];
-      for (const [p, q, rid, purpose] of [
-        ["openalex", "works research papers", "openalex:get:/works", "Scholarly literature"],
-        ["exa", "web search", "exa:post:/search", "Cross-check web search"]
-      ]) {
-        const r = await produck.search(q, { provider: p, limit: 3 });
-        const c = (r.candidates || []).find((x) => x.routeId === rid && (x.auth_status === "public" || x.auth_status === "instant"));
-        if (c) wants.push({
-          routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
-          summary: c.summary || c.providerId, authStatus: c.auth_status, purpose
-        });
-      }
-      return wants;
-    }`);
-    for (const item of extraEnv.result || []) {
-      if (!discovered.some((d) => d.routeId === item.routeId)) {
-        discovered.push(item);
+    if (!discovered.some((d) => d.providerId === "tavily" || d.providerId === "exa")) {
+      const webEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
+        const out = [];
+        for (const p of ["tavily", "exa"]) {
+          const r = await produck.search("web search", { provider: p, limit: 3 });
+          const c = (r.candidates || []).find(
+            (x) => x.routeId === p + ":post:/search" && (x.auth_status === "instant" || x.auth_status === "public")
+          );
+          if (c) out.push({
+            routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
+            summary: c.summary || c.providerId, authStatus: c.auth_status, purpose: "Current web search"
+          });
+        }
+        return out;
+      }`);
+      if (Array.isArray(webEnv.result) && webEnv.result.length > 0) {
+        discovered.unshift(webEnv.result[0]);
       }
     }
-  }
 
-  const maxExec = mode === "deep" ? 4 : 2;
-  const selectedRoutes = discovered.slice(0, maxExec);
+    if ((mode === "deep" || depth === "thorough") && discovered.length < 3) {
+      const extraEnv = await produckSearchCode<DiscoveredRoute[]>(`async () => {
+        const wants = [];
+        for (const [p, q, rid, purpose] of [
+          ["openalex", "works research papers", "openalex:get:/works", "Scholarly literature"],
+          ["exa", "web search", "exa:post:/search", "Cross-check web search"]
+        ]) {
+          const r = await produck.search(q, { provider: p, limit: 3 });
+          const c = (r.candidates || []).find((x) => x.routeId === rid && (x.auth_status === "public" || x.auth_status === "instant"));
+          if (c) wants.push({
+            routeId: c.routeId, providerId: c.providerId, method: c.method, path: c.path,
+            summary: c.summary || c.providerId, authStatus: c.auth_status, purpose
+          });
+        }
+        return wants;
+      }`);
+      for (const item of extraEnv.result || []) {
+        if (!discovered.some((d) => d.routeId === item.routeId)) {
+          discovered.push(item);
+        }
+      }
+    }
 
-  if (selectedRoutes.length === 0) {
-    throw new Error("Produck did not return any usable API routes for this question.");
-  }
+    const maxExec = depth === "thorough" || mode === "deep" ? 4 : depth === "concise" ? 1 : 2;
+    const selectedRoutes = discovered.slice(0, maxExec);
 
-  emit(
-    makeEvent("discover", "success", `Selected ${selectedRoutes.length} route(s)`, {
-      detail: selectedRoutes.map((r) => `${r.routeId} (${r.authStatus})`).join(", "),
-      api: "POST /api/v1/search/code",
-      latencyMs: Date.now() - discoverStart,
-    })
-  );
-
-  // 3. Execute selected routes via Produck /api/v1/execute
-  const gathered: GatheredSourceResult[] = [];
-  const allSources: SourceItem[] = [];
-  const allFacts: string[] = [];
-  const partialFailures: string[] = [];
-
-  for (const route of selectedRoutes) {
-    const spec = buildExecutionSpec(route, question, route.purpose);
-    if (!spec) {
-      continue;
+    if (selectedRoutes.length === 0) {
+      throw new Error("The search service is busy. Please try again.");
     }
 
     emit(
-      makeEvent("execute", "running", `Calling ${route.providerId}`, {
-        api: route.routeId,
+      makeEvent("discover", "success", `Selected ${selectedRoutes.length} route(s)`, {
+        detail: selectedRoutes.map((r) => `${r.routeId} (${r.authStatus})`).join(", "),
+        api: "POST /api/v1/search/code",
+        latencyMs: Date.now() - discoverStart,
       })
     );
 
-    const start = Date.now();
-    try {
-      const execCode =
-        route.providerId === "hackernews"
-          ? `async () => {
-              const idsRes = await produck.call(${JSON.stringify(spec)});
-              const ids = Array.isArray(idsRes.body) ? idsRes.body.slice(0, 6) : [];
-              const items = [];
-              for (const id of ids) {
-                try {
-                  const it = await produck.call({ route_id: "hackernews:get:/item/{id}.json", path_params: { id: String(id) } });
-                  if (it && it.body) items.push(it.body);
-                } catch {}
-              }
-              return { status: idsRes.status, body: { items }, error: idsRes.error };
-            }`
-          : `async () => {
-              const r = await produck.call(${JSON.stringify(spec)});
-              return { status: r.status, body: r.body, error: r.error };
-            }`;
+    // 3. Execute selected routes via Produck /api/v1/execute
+    for (const route of selectedRoutes) {
+      const spec = buildExecutionSpec(route, effectiveQuestion, route.purpose, dateRange, depth);
+      if (!spec) continue;
 
-      const env = await produckExecuteCode<{ status?: number; body?: unknown; error?: string | null }>(execCode);
-      const latencyMs = Date.now() - start;
-      const status = env.result?.status ?? 200;
+      emit(makeEvent("execute", "running", `Calling ${route.providerId}`, { api: route.routeId }));
 
-      if (env.result?.error || status >= 400) {
-        const msg = env.result?.error || `HTTP ${status}`;
-        partialFailures.push(`${route.routeId} failed: ${msg}`);
+      const start = Date.now();
+      try {
+        const execCode =
+          route.providerId === "hackernews"
+            ? `async () => {
+                const idsRes = await produck.call(${JSON.stringify(spec)});
+                const ids = Array.isArray(idsRes.body) ? idsRes.body.slice(0, 6) : [];
+                const items = [];
+                for (const id of ids) {
+                  try {
+                    const it = await produck.call({ route_id: "hackernews:get:/item/{id}.json", path_params: { id: String(id) } });
+                    if (it && it.body) items.push(it.body);
+                  } catch {}
+                }
+                return { status: idsRes.status, body: { items }, error: idsRes.error };
+              }`
+            : `async () => {
+                const r = await produck.call(${JSON.stringify(spec)});
+                return { status: r.status, body: r.body, error: r.error };
+              }`;
+
+        const env = await produckExecuteCode<{ status?: number; body?: unknown; error?: string | null }>(execCode);
+        const latencyMs = Date.now() - start;
+        const status = env.result?.status ?? 200;
+
+        if (env.result?.error || status >= 400) {
+          const msg = env.result?.error || `HTTP ${status}`;
+          partialFailures.push(`${route.providerId} unavailable`);
+          gathered.push({
+            routeId: route.routeId,
+            providerId: route.providerId,
+            purpose: route.purpose,
+            status: "failed",
+            error: msg,
+            latencyMs,
+            extractedFacts: [],
+            sources: [],
+          });
+          emit(makeEvent("execute", "error", `${route.providerId} failed`, { detail: msg, api: route.routeId, latencyMs }));
+          continue;
+        }
+
+        const { facts, sources } = extractFactsAndSources(route.providerId, route.routeId, env.result?.body);
+        allFacts.push(...facts);
+        allSources.push(...sources);
+
+        gathered.push({
+          routeId: route.routeId,
+          providerId: route.providerId,
+          purpose: route.purpose,
+          status: "success",
+          latencyMs,
+          extractedFacts: facts,
+          sources,
+        });
+
+        emit(
+          makeEvent("execute", "success", `${route.providerId} succeeded`, {
+            detail: `${facts.length} facts, ${sources.length} URLs`,
+            api: route.routeId,
+            latencyMs,
+          })
+        );
+      } catch (err) {
+        const latencyMs = Date.now() - start;
+        const msg = err instanceof Error ? err.message : String(err);
+        partialFailures.push(`${route.providerId} unavailable`);
         gathered.push({
           routeId: route.routeId,
           providerId: route.providerId,
@@ -446,61 +535,30 @@ ${userChoseCategory ? `User selected category: "${optionalCategory}"` : "Auto-de
           sources: [],
         });
         emit(makeEvent("execute", "error", `${route.providerId} failed`, { detail: msg, api: route.routeId, latencyMs }));
-        continue;
       }
-
-      const { facts, sources } = extractFactsAndSources(route.providerId, route.routeId, env.result?.body);
-      allFacts.push(...facts);
-      allSources.push(...sources);
-
-      gathered.push({
-        routeId: route.routeId,
-        providerId: route.providerId,
-        purpose: route.purpose,
-        status: "success",
-        latencyMs,
-        extractedFacts: facts,
-        sources,
-      });
-
-      emit(
-        makeEvent("execute", "success", `${route.providerId} succeeded`, {
-          detail: `${facts.length} facts, ${sources.length} URLs`,
-          api: route.routeId,
-          latencyMs,
-        })
-      );
-    } catch (err) {
-      const latencyMs = Date.now() - start;
-      const msg = err instanceof Error ? err.message : String(err);
-      partialFailures.push(`${route.routeId} failed: ${msg}`);
-      gathered.push({
-        routeId: route.routeId,
-        providerId: route.providerId,
-        purpose: route.purpose,
-        status: "failed",
-        error: msg,
-        latencyMs,
-        extractedFacts: [],
-        sources: [],
-      });
-      emit(makeEvent("execute", "error", `${route.providerId} failed`, { detail: msg, api: route.routeId, latencyMs }));
     }
+
+    const successfulCount = gathered.filter((g) => g.status === "success").length;
+    if (successfulCount === 0) {
+      throw new Error("The search service is busy. Please try again.");
+    }
+  } else {
+    emit(makeEvent("discover", "warning", "Web search turned off; answering without external sources"));
   }
 
   const maxSources = mode === "deep" ? 8 : 3;
-  const relevantSources = rankAndFilterSources(allSources, question, scoreRelevance, maxSources);
-  const successfulCount = gathered.filter((g) => g.status === "success").length;
+  const relevantSources = webSearch
+    ? rankAndFilterSources(allSources, effectiveQuestion, scoreRelevance, maxSources)
+    : [];
 
-  if (successfulCount === 0) {
-    throw new Error(
-      `All Produck API calls failed (${partialFailures.join("; ") || "no data returned"}).`
-    );
-  }
-
-  // 4. Write SHORT answer (default) or FULL report (Deep Research only)
+  // 4. Write SHORT answer (default) or MODE-SPECIFIC structured report
+  simpleActivity.push(
+    webSearch
+      ? `Checked ${gathered.filter((g) => g.status === "success").length} live source(s) and reviewed ${relevantSources.length} relevant link(s)`
+      : "Prepared the answer without external web search"
+  );
   emit(
-    makeEvent("analyse", "running", mode === "deep" ? "Cross-checking & writing detailed report" : "Writing concise answer", {
+    makeEvent("analyse", "running", isDetailedMode ? "Cross-checking & writing report" : "Writing concise answer", {
       api: `Gemini (${modelUsed})`,
     })
   );
@@ -508,29 +566,45 @@ ${userChoseCategory ? `User selected category: "${optionalCategory}"` : "Auto-de
   let shortAnswer = "";
   let title = question;
   let summary = "";
+  let verdict: string | null = null;
   let sections: ReportSection[] = [];
   let crossCheckNotes: string[] = [];
   let followUpQuestions: string[] = [];
+  const contextBlock = conversationContext?.trim()
+    ? `\nPREVIOUS CONVERSATION CONTEXT:\n${conversationContext.trim().slice(0, 2000)}\n`
+    : "";
+
+  const styleInstruction =
+    answerStyle === "expert"
+      ? "Use an expert, precise tone suitable for a knowledgeable reader."
+      : "Use simple, plain, easy-to-understand language.";
+  const languageInstruction = `Write the response in ${language}.`;
 
   if (mode === "quick") {
     const quickSystem = `You are a concise, accurate Universal Research Agent answering in the "${resolvedCategory}" category.
+${styleInstruction} ${languageInstruction}
 STRICT RULES:
 1. Answer directly in 2 to 4 short sentences, STRICTLY under 80 words total.
 2. NO headings, NO markdown, NO bullet lists, NO long summaries.
-3. ONLY use facts present in the EVIDENCE. Never invent facts, numbers, or URLs.
+3. ONLY use facts present in the EVIDENCE (and previous context if provided). Never invent facts, numbers, or URLs.
 4. Return ONLY valid JSON:
 {
   "shortAnswer": string,
   "followUpQuestions": string[] (2 to 3 short questions)
 }`;
 
-    const quickPrompt = `Question: "${question}"
-Category: ${resolvedCategory}
+    const quickPrompt = webSearch
+      ? `Question: "${effectiveQuestion}"
+Category: ${resolvedCategory}${contextBlock}
 
 EVIDENCE:
 ${allFacts.slice(0, 20).join("\n")}
 
-Answer directly in 2 to 4 sentences (under 80 words).`;
+Answer directly in 2 to 4 sentences (under 80 words).`
+      : `Question: "${effectiveQuestion}"
+Category: ${resolvedCategory}${contextBlock}
+
+Web search is turned off. Answer directly and accurately in 2 to 4 sentences (under 80 words) using established knowledge. Never invent URLs or citations.`;
 
     const { data } = await generateGeminiJson<{
       shortAnswer: string;
@@ -545,13 +619,24 @@ Answer directly in 2 to 4 sentences (under 80 words).`;
     summary = shortAnswer;
     followUpQuestions = Array.isArray(data.followUpQuestions) ? data.followUpQuestions.slice(0, 3) : [];
   } else {
-    const deepSystem = `You are the Universal Research Agent writing a detailed Deep Research report in the "${resolvedCategory}" category.
+    const modeInstructions: Record<Exclude<ResearchMode, "quick">, string> = {
+      deep: "Write a thorough Deep Research report covering Executive Summary, Key Findings, Recent Developments, Opportunities, Challenges & Risks, and Next Steps.",
+      trends: "Write a Trend Discovery report covering Top Emerging Trends, Driving Signals, Key Players or Shifts, What to Watch Next, and Opportunities.",
+      compare: "Write a Comparison report clearly comparing the options/topics across Key Differences, Strengths, Weaknesses, Best Use Cases, and Summary Takeaway.",
+      business: "Write a Business Intelligence report covering Market Overview, Key Competitors & Signals, Growth Opportunities, Risks & Challenges, and Actionable Insights.",
+      factcheck: "Write a Fact Check report. Set `verdict` to one of: 'Supported', 'Partially Supported', 'Mixed / Disputed', 'Unsupported', or 'Insufficient Evidence'. Cover Claim Analysis, Supporting Evidence, Conflicting Evidence, and Conclusion.",
+    };
+
+    const deepSystem = `You are the Universal Research Agent writing a "${mode}" report in the "${resolvedCategory}" category.
+${modeInstructions[mode]}
+${styleInstruction} ${languageInstruction}
 STRICT RULES:
 1. NEVER invent facts, statistics, dates, or URLs.
 2. Use ONLY the provided EVIDENCE. Note any gaps or disagreements in crossCheckNotes.
 3. Return ONLY valid JSON:
 {
   "title": string,
+  "verdict": string | null,
   "shortAnswer": string (2-3 sentences, under 80 words),
   "summary": string,
   "sections": [
@@ -561,8 +646,11 @@ STRICT RULES:
   "followUpQuestions": string[] (3 to 4 questions)
 }`;
 
-    const deepPrompt = `Question: "${question}"
+    const deepPrompt = webSearch
+      ? `Question: "${effectiveQuestion}"
 Category: ${resolvedCategory}
+Mode: ${mode}
+Depth: ${depth}${contextBlock}
 Suggested headings: ${JSON.stringify(plan.reportSectionTitles)}
 Partial failures: ${JSON.stringify(partialFailures)}
 
@@ -570,10 +658,18 @@ EVIDENCE:
 ${allFacts.slice(0, 40).join("\n")}
 
 RELEVANT SOURCE URLS:
-${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n") || "(none)"}`;
+${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n") || "(none)"}`
+      : `Question: "${effectiveQuestion}"
+Category: ${resolvedCategory}
+Mode: ${mode}
+Depth: ${depth}${contextBlock}
+Suggested headings: ${JSON.stringify(plan.reportSectionTitles)}
+
+Web search is turned off. Write a structured report using established knowledge only. Never invent URLs, quotes, or citations.`;
 
     const { data } = await generateGeminiJson<{
       title: string;
+      verdict?: string | null;
       shortAnswer: string;
       summary: string;
       sections: Array<{ heading: string; body: string; bullets?: string[] }>;
@@ -586,6 +682,7 @@ ${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n"
     });
 
     title = data.title || question;
+    verdict = mode === "factcheck" ? data.verdict || "Insufficient Evidence" : null;
     shortAnswer = clampToWordLimit(data.shortAnswer || data.summary || "", 80);
     summary = data.summary || shortAnswer;
     sections = (Array.isArray(data.sections) ? data.sections : []).map((s, idx) => ({
@@ -598,8 +695,12 @@ ${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n"
     followUpQuestions = Array.isArray(data.followUpQuestions) ? data.followUpQuestions.slice(0, 4) : [];
   }
 
+  simpleActivity.push(
+    isDetailedMode ? "Organized the findings into a structured report" : "Wrote a short, direct answer"
+  );
+
   emit(
-    makeEvent("report", "success", mode === "deep" ? "Detailed report ready" : "Short answer ready", {
+    makeEvent("report", "success", isDetailedMode ? "Report ready" : "Short answer ready", {
       detail: `${relevantSources.length} relevant source(s)`,
       api: `Gemini (${modelUsed})`,
     })
@@ -616,6 +717,7 @@ ${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n"
     disclaimer: getAdviceDisclaimer(resolvedCategory),
     shortAnswer,
     summary,
+    verdict,
     sections,
     followUpQuestions,
     sources: relevantSources,
@@ -627,11 +729,34 @@ ${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n"
     })),
     partialFailures,
     crossCheckNotes,
+    planSteps: includePlan ? plan.subQuestions : undefined,
+    simpleActivity,
+    webSearchUsed: webSearch,
     modelUsed,
     createdAt: new Date().toISOString(),
   };
 
   saveReportToDb(report, activity, userId);
+
+  // Create in-app notification if enabled in user settings
+  if (notificationsEnabled) {
+    try {
+      const db = getDb();
+      db.prepare(
+        "INSERT INTO notifications (id, user_id, title, message, report_id, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
+      ).run(
+        randomUUID(),
+        userId,
+        mode === "quick" ? "Answer ready" : "Research finished",
+        report.title.slice(0, 120),
+        report.id,
+        report.createdAt
+      );
+    } catch {
+      // Non-critical
+    }
+  }
+
   emit(makeEvent("done", "success", "Done"));
 
   return report;

@@ -1,6 +1,15 @@
 import type { Category } from "./categories";
 
-export type ResearchMode = "quick" | "deep";
+export type ResearchMode =
+  | "quick"
+  | "deep"
+  | "trends"
+  | "compare"
+  | "business"
+  | "factcheck";
+
+export type ResearchDepth = "concise" | "standard" | "thorough";
+export type DateRangeFilter = "any" | "day" | "week" | "month" | "year";
 
 export type StepStatus = "running" | "success" | "warning" | "error";
 
@@ -51,6 +60,7 @@ export interface ResearchReport {
   disclaimer?: string | null;
   shortAnswer: string;
   summary: string;
+  verdict?: string | null;
   sections: ReportSection[];
   followUpQuestions: string[];
   sources: SourceItem[];
@@ -62,6 +72,9 @@ export interface ResearchReport {
   }[];
   partialFailures: string[];
   crossCheckNotes: string[];
+  planSteps?: string[];
+  simpleActivity?: string[];
+  webSearchUsed?: boolean;
   modelUsed: string;
   language?: string;
   createdAt: string;

@@ -45,7 +45,10 @@ export default async function HomePage() {
 
   return (
     <AppShell user={{ id: user.id, name: user.name, email: user.email }}>
-      <ChatWorkspace userName={user.name} />
+      <ChatWorkspace
+        userName={user.name}
+        initialMode={user.preferences.defaultMode === "deep" ? "deep" : "quick"}
+      />
     </AppShell>
   );
 }

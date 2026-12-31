@@ -17,7 +17,11 @@ export default async function ResearchPage({
   const params = await searchParams;
   return (
     <AppShell user={{ id: user.id, name: user.name, email: user.email }}>
-      <ChatWorkspace userName={user.name} initialQuestion={params.q ?? ""} />
+      <ChatWorkspace
+        userName={user.name}
+        initialQuestion={params.q ?? ""}
+        initialMode={user.preferences.defaultMode === "deep" ? "deep" : "quick"}
+      />
     </AppShell>
   );
 }

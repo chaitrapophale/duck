@@ -19,9 +19,10 @@ function getGeminiConfig() {
   const apiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
   const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
   if (!apiKey) {
+    console.error("[Gemini] GEMINI_API_KEY is not configured.");
     throw new GeminiError(
-      "The AI service is not configured yet. Please add your key in .env and restart the server.",
-      { code: "AUTH_MISSING", status: 401, retryable: false }
+      "The research assistant is temporarily unavailable. Please try again later.",
+      { code: "AUTH_MISSING", status: 503, retryable: false }
     );
   }
   return { apiKey, model };
@@ -92,7 +93,7 @@ export async function generateGeminiJson<T>(params: {
 
         if (response.status === 401 || response.status === 403) {
           throw new GeminiError(
-            "AI service authentication failed. Please check your key in .env.",
+            "The research assistant is temporarily unavailable. Please try again later.",
             { status: response.status, code: "AUTH_INVALID", retryable: false }
           );
         }
@@ -108,7 +109,7 @@ export async function generateGeminiJson<T>(params: {
         }
         if (response.status === 404) {
           throw new GeminiError(
-            "The configured AI model is unavailable. Please check your .env settings.",
+            "The research assistant is temporarily unavailable. Please try again later.",
             { status: 404, code: "MODEL_NOT_FOUND", retryable: false }
           );
         }
