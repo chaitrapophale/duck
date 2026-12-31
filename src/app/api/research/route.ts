@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { runResearchAgent } from "@/lib/agent";
+import { getCurrentUser } from "@/lib/auth";
 import { GeminiError } from "@/lib/gemini";
 import { ProduckError, SERVICE_BUSY_MESSAGE } from "@/lib/produck";
 
@@ -21,6 +22,11 @@ function sanitizeUserError(message: string): string {
 }
 
 export async function POST(req: Request) {
+  const user = await getCurrentUser();
+  if (!user) {
+    return NextResponse.json({ error: "Please log in to continue." }, { status: 401 });
+  }
+
   let parsed;
   try {
     const body = await req.json();
@@ -43,6 +49,7 @@ export async function POST(req: Request) {
     const report = await runResearchAgent({
       question,
       mode,
+      userId: user.id,
       optionalCategory: category,
       // Logs stay strictly in the server terminal — never streamed to UI
       emit: (ev) => {

@@ -15,6 +15,13 @@ function getDbPath(): string {
   return path.resolve(process.cwd(), "data", "research.db");
 }
 
+function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
+
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
@@ -24,8 +31,52 @@ export function getDb(): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      interests_json TEXT NOT NULL DEFAULT '[]',
+      preferences_json TEXT NOT NULL DEFAULT '{}',
+      onboarded INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS password_resets (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS notifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      report_id TEXT,
+      is_read INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS reports (
       id TEXT PRIMARY KEY,
+      user_id TEXT,
       question TEXT NOT NULL,
       mode TEXT NOT NULL,
       topic_domain TEXT NOT NULL,
@@ -37,15 +88,23 @@ export function getDb(): DatabaseSync {
     );
   `);
 
+  // Safe migration for existing Stage 1 DBs
+  ensureColumn(db, "reports", "user_id", "TEXT");
+  ensureColumn(db, "reports", "saved", "INTEGER NOT NULL DEFAULT 0");
+
   dbInstance = db;
   return db;
 }
 
-export function saveReportToDb(report: ResearchReport, activity: ActivityEvent[]): void {
+export function saveReportToDb(
+  report: ResearchReport,
+  activity: ActivityEvent[],
+  userId: string
+): void {
   const db = getDb();
   const stmt = db.prepare(`
-    INSERT INTO reports (id, question, mode, topic_domain, title, report_json, activity_json, created_at, saved)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO reports (id, user_id, question, mode, topic_domain, title, report_json, activity_json, created_at, saved)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
     ON CONFLICT(id) DO UPDATE SET
       title = excluded.title,
       report_json = excluded.report_json,
@@ -53,6 +112,7 @@ export function saveReportToDb(report: ResearchReport, activity: ActivityEvent[]
   `);
   stmt.run(
     report.id,
+    userId,
     report.question,
     report.mode,
     report.topicDomain,
@@ -63,34 +123,41 @@ export function saveReportToDb(report: ResearchReport, activity: ActivityEvent[]
   );
 }
 
-export function getReportById(id: string): { report: ResearchReport; activity: ActivityEvent[] } | null {
+export function getReportByIdForUser(
+  id: string,
+  userId: string
+): { report: ResearchReport; activity: ActivityEvent[]; saved: boolean } | null {
   const db = getDb();
   const row = db
-    .prepare("SELECT report_json, activity_json FROM reports WHERE id = ?")
-    .get(id) as { report_json: string; activity_json: string } | undefined;
+    .prepare("SELECT report_json, activity_json, saved FROM reports WHERE id = ? AND user_id = ?")
+    .get(id, userId) as
+    | { report_json: string; activity_json: string; saved: number }
+    | undefined;
 
   if (!row) return null;
   return {
     report: JSON.parse(row.report_json) as ResearchReport,
     activity: JSON.parse(row.activity_json) as ActivityEvent[],
+    saved: Boolean(row.saved),
   };
 }
 
-export function listRecentReports(limit = 20): Array<{
+export function listRecentReportsForUser(userId: string, limit = 30): Array<{
   id: string;
   question: string;
   mode: string;
   topicDomain: string;
   title: string;
   createdAt: string;
+  saved: boolean;
   sourceCount: number;
 }> {
   const db = getDb();
   const rows = db
     .prepare(
-      "SELECT id, question, mode, topic_domain, title, report_json, created_at FROM reports ORDER BY created_at DESC LIMIT ?"
+      "SELECT id, question, mode, topic_domain, title, report_json, created_at, saved FROM reports WHERE user_id = ? ORDER BY created_at DESC LIMIT ?"
     )
-    .all(limit) as Array<{
+    .all(userId, limit) as Array<{
     id: string;
     question: string;
     mode: string;
@@ -98,6 +165,7 @@ export function listRecentReports(limit = 20): Array<{
     title: string;
     report_json: string;
     created_at: string;
+    saved: number;
   }>;
 
   return rows.map((r) => {
@@ -115,6 +183,7 @@ export function listRecentReports(limit = 20): Array<{
       topicDomain: r.topic_domain,
       title: r.title,
       createdAt: r.created_at,
+      saved: Boolean(r.saved),
       sourceCount,
     };
   });

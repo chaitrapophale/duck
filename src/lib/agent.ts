@@ -194,10 +194,11 @@ function buildExecutionSpec(route: DiscoveredRoute, question: string, purpose: s
 export async function runResearchAgent(params: {
   question: string;
   mode: ResearchMode;
+  userId: string;
   optionalCategory?: string | null;
   emit: EmitFn;
 }): Promise<ResearchReport> {
-  const { question, mode, optionalCategory } = params;
+  const { question, mode, userId, optionalCategory } = params;
   const activity: ActivityEvent[] = [];
 
   const emit = (event: ActivityEvent) => {
@@ -630,7 +631,7 @@ ${relevantSources.map((s) => `- [${s.provider}] ${s.title}: ${s.url}`).join("\n"
     createdAt: new Date().toISOString(),
   };
 
-  saveReportToDb(report, activity);
+  saveReportToDb(report, activity, userId);
   emit(makeEvent("done", "success", "Done"));
 
   return report;

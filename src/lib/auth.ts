@@ -1,0 +1,175 @@
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
+import { cookies } from "next/headers";
+import { getDb } from "./db";
+
+export const SESSION_COOKIE_NAME = "ura_session";
+const SESSION_TTL_DAYS = 30;
+
+export interface PublicUser {
+  id: string;
+  name: string;
+  email: string;
+  interests: string[];
+  preferences: {
+    defaultMode?: "quick" | "deep";
+    answerStyle?: "concise" | "balanced" | "detailed";
+  };
+  onboarded: boolean;
+  createdAt: string;
+}
+
+interface UserRow {
+  id: string;
+  name: string;
+  email: string;
+  password_hash: string;
+  interests_json: string;
+  preferences_json: string;
+  onboarded: number;
+  created_at: string;
+}
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString("hex");
+  const derived = scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, keyHex] = parts;
+  if (!salt || !keyHex) return false;
+
+  const derived = scryptSync(password, salt, 64);
+  const stored = Buffer.from(keyHex, "hex");
+  if (derived.length !== stored.length) return false;
+  return timingSafeEqual(derived, stored);
+}
+
+export function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function rowToPublicUser(row: UserRow): PublicUser {
+  let interests: string[] = [];
+  let preferences: PublicUser["preferences"] = {};
+  try {
+    interests = JSON.parse(row.interests_json || "[]");
+  } catch {
+    interests = [];
+  }
+  try {
+    preferences = JSON.parse(row.preferences_json || "{}");
+  } catch {
+    preferences = {};
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    interests,
+    preferences,
+    onboarded: Boolean(row.onboarded),
+    createdAt: row.created_at,
+  };
+}
+
+export async function createSessionCookie(userId: string): Promise<void> {
+  const db = getDb();
+  const rawToken = randomBytes(32).toString("base64url");
+  const tokenHash = hashToken(rawToken);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
+
+  db.prepare(
+    "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)"
+  ).run(randomUUID(), userId, tokenHash, expiresAt.toISOString(), now.toISOString());
+
+  const cookieStore = await cookies();
+  cookieStore.set(SESSION_COOKIE_NAME, rawToken, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    expires: expiresAt,
+  });
+}
+
+export async function getCurrentUser(): Promise<PublicUser | null> {
+  const cookieStore = await cookies();
+  const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  if (!rawToken) return null;
+
+  const db = getDb();
+  const tokenHash = hashToken(rawToken);
+
+  const row = db
+    .prepare(
+      `SELECT u.id, u.name, u.email, u.password_hash, u.interests_json, u.preferences_json, u.onboarded, u.created_at, s.expires_at
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?`
+    )
+    .get(tokenHash) as (UserRow & { expires_at: string }) | undefined;
+
+  if (!row) return null;
+
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+    return null;
+  }
+
+  return rowToPublicUser(row);
+}
+
+export async function destroyCurrentSession(): Promise<void> {
+  const cookieStore = await cookies();
+  const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  if (rawToken) {
+    const db = getDb();
+    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(rawToken));
+  }
+  cookieStore.delete(SESSION_COOKIE_NAME);
+}
+
+export function findUserByEmail(email: string): UserRow | null {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT * FROM users WHERE email = ?")
+    .get(email.trim().toLowerCase()) as UserRow | undefined;
+  return row ?? null;
+}
+
+export function createUser(params: {
+  name: string;
+  email: string;
+  password: string;
+}): PublicUser {
+  const db = getDb();
+  const id = randomUUID();
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const passwordHash = hashPassword(params.password);
+  const createdAt = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO users (id, name, email, password_hash, interests_json, preferences_json, onboarded, created_at)
+     VALUES (?, ?, ?, ?, '[]', '{}', 0, ?)`
+  ).run(id, params.name.trim(), normalizedEmail, passwordHash, createdAt);
+
+  return {
+    id,
+    name: params.name.trim(),
+    email: normalizedEmail,
+    interests: [],
+    preferences: {},
+    onboarded: false,
+    createdAt,
+  };
+}
