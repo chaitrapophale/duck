@@ -143,15 +143,25 @@ export async function generateGeminiJson<T>(params: {
       }
 
       const cleaned = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+      const firstBrace = cleaned.indexOf("{");
+      const lastBrace = cleaned.lastIndexOf("}");
+      const jsonSlice =
+        firstBrace >= 0 && lastBrace > firstBrace
+          ? cleaned.slice(firstBrace, lastBrace + 1)
+          : cleaned;
       try {
-        const parsed = JSON.parse(cleaned) as T;
+        const parsed = JSON.parse(jsonSlice) as T;
         return { data: parsed, model };
       } catch {
-        console.warn("[Gemini] Invalid JSON response");
-        throw new GeminiError(
+        console.warn(`[Gemini] attempt ${attempt}/${MAX_RETRIES + 1} invalid JSON response`);
+        const err = new GeminiError(
           "The AI response could not be read properly. Please try again.",
-          { code: "INVALID_JSON", retryable: false }
+          { code: "INVALID_JSON", retryable: true }
         );
+        if (attempt > MAX_RETRIES) throw err;
+        lastError = err;
+        await sleep(500 * attempt);
+        continue;
       }
     } catch (err) {
       clearTimeout(timer);

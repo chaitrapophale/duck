@@ -21,10 +21,10 @@ A warm, light-themed research and chat web app that answers questions on any top
 
 ## How Produck Is Used
 
-All Produck calls happen strictly on the backend in `src/lib/produck.ts` and `src/lib/agent.ts`:
+All Produck calls happen strictly on the backend in `src/lib/produck.ts` and `src/lib/agent.ts` using **`@modelcontextprotocol/sdk`** (`Client` + `StreamableHTTPClientTransport`) connected to Produck's hosted MCP router (`https://agentic.tryproduck.com/mcp` with `Authorization: Bearer <PRODUCK_API_KEY>`):
 
-1. **Discover (`POST /api/v1/search/code`):** Based on the user's question and mode, Gemini plans targeted search intents. The backend sends a read-only JavaScript snippet to Produck's `/api/v1/search/code` endpoint using `produck.search(...)` to dynamically pick relevant public/instant routes (such as Tavily, Exa, OpenAlex, Wikipedia, Hacker News, Frankfurter, CoinGecko, DefiLlama, Finnhub, Twelve Data, and GLEIF).
-2. **Execute (`POST /api/v1/execute`):** The backend invokes each selected route via `produck.call(...)` inside `/api/v1/execute` with timeouts (20s) and up to 3 retries for transient errors (`429`, `500`, `502`, `503`, `504`, timeouts, and network errors). If one source fails, the agent logs the failure in the server terminal and continues with working sources.
+1. **Discover (`search({ code })`):** Based on the user's question and mode, Gemini plans targeted search intents. The backend calls the MCP `search` tool with a read-only JavaScript snippet using `produck.search(...)` to dynamically pick relevant public/instant routes (such as Tavily, Exa, OpenAlex, Wikipedia, Hacker News, Frankfurter, CoinGecko, DefiLlama, Finnhub, Twelve Data, and GLEIF).
+2. **Execute (`execute({ code })`):** The backend invokes each selected route via `produck.call(...)` inside the MCP `execute` tool with timeouts (20s) and up to 3 retries for transient errors (`429`, `500`, `502`, `503`, `504`, timeouts, and network errors). If one source fails, the agent logs the failure in the server terminal and continues with working sources.
 3. **Strict Grounding:** Only facts and valid `http/https` URLs returned by the live APIs are passed to Gemini and shown as clickable sources.
 
 ---
@@ -33,8 +33,8 @@ All Produck calls happen strictly on the backend in `src/lib/produck.ts` and `sr
 
 - **Next.js (App Router)** + **TypeScript**
 - **Tailwind CSS v4** (warm palette: `#FFF4D2` cream, `#FFC15C` yellow, `#EE7022` orange, `#5B1A03` brown)
-- **SQLite** (Node.js built-in `node:sqlite`, stored in `./data/research.db`)
-- **Produck REST API** (`/api/v1/search/code` & `/api/v1/execute`)
+- **SQLite / Turso** (`@libsql/client` — Turso in production when `TURSO_DATABASE_URL` is set, local `./data/research.db` when unset)
+- **Produck Hosted MCP Router** (`https://agentic.tryproduck.com/mcp` via `@modelcontextprotocol/sdk` Streamable HTTP: `search({ code })` & `execute({ code })`)
 - **Google Gemini REST API** (configured via `.env`)
 
 ---
