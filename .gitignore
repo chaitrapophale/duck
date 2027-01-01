@@ -27,6 +27,9 @@ mcp_config.json
 *.sqlite
 *.sqlite3
 
+# Vercel
+.vercel
+
 # Logs & misc
 npm-debug.log*
 yarn-debug.log*
@@ -34,3 +37,6 @@ yarn-error.log*
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+
+.vercel
+.env*

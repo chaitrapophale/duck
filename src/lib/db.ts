@@ -8,9 +8,16 @@ let dbInstance: DatabaseSync | null = null;
 function getDbPath(): string {
   const configured = process.env.DATABASE_PATH?.trim();
   if (configured) {
+    // On Vercel serverless, the project directory is read-only; route relative DB paths to /tmp.
+    if (process.env.VERCEL && !path.isAbsolute(configured)) {
+      return path.join("/tmp", path.basename(configured));
+    }
     return path.isAbsolute(configured)
       ? configured
       : path.resolve(process.cwd(), configured);
+  }
+  if (process.env.VERCEL) {
+    return "/tmp/research.db";
   }
   return path.resolve(process.cwd(), "data", "research.db");
 }
