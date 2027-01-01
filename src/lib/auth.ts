@@ -28,7 +28,7 @@ export interface PublicUser {
   createdAt: string;
 }
 
-interface UserRow {
+export interface UserRow {
   id: string;
   name: string;
   email: string;
@@ -75,40 +75,41 @@ export function normalizePreferences(raw: unknown): UserPreferences {
   return { defaultMode, answerStyle, language, notificationsEnabled };
 }
 
-function rowToPublicUser(row: UserRow): PublicUser {
+function rowToPublicUser(row: Record<string, unknown>): PublicUser {
   let interests: string[] = [];
   let preferences: UserPreferences = normalizePreferences({});
   try {
-    interests = JSON.parse(row.interests_json || "[]");
+    interests = JSON.parse(String(row.interests_json ?? "[]"));
   } catch {
     interests = [];
   }
   try {
-    preferences = normalizePreferences(JSON.parse(row.preferences_json || "{}"));
+    preferences = normalizePreferences(JSON.parse(String(row.preferences_json ?? "{}")));
   } catch {
     preferences = normalizePreferences({});
   }
   return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
+    id: String(row.id),
+    name: String(row.name),
+    email: String(row.email),
     interests,
     preferences,
-    onboarded: Boolean(row.onboarded),
-    createdAt: row.created_at,
+    onboarded: Boolean(Number(row.onboarded)),
+    createdAt: String(row.created_at),
   };
 }
 
 export async function createSessionCookie(userId: string): Promise<void> {
-  const db = getDb();
+  const db = await getDb();
   const rawToken = randomBytes(32).toString("base64url");
   const tokenHash = hashToken(rawToken);
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_TTL_DAYS * 24 * 60 * 60 * 1000);
 
-  db.prepare(
-    "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)"
-  ).run(randomUUID(), userId, tokenHash, expiresAt.toISOString(), now.toISOString());
+  await db.execute({
+    sql: "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+    args: [randomUUID(), userId, tokenHash, expiresAt.toISOString(), now.toISOString()],
+  });
 
   const cookieStore = await cookies();
   cookieStore.set(SESSION_COOKIE_NAME, rawToken, {
@@ -125,68 +126,87 @@ export async function getCurrentUser(): Promise<PublicUser | null> {
   const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   if (!rawToken) return null;
 
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashToken(rawToken);
 
-  const row = db
-    .prepare(
-      `SELECT u.id, u.name, u.email, u.password_hash, u.interests_json, u.preferences_json, u.onboarded, u.created_at, s.expires_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(tokenHash) as (UserRow & { expires_at: string }) | undefined;
+  const res = await db.execute({
+    sql: `SELECT u.id, u.name, u.email, u.password_hash, u.interests_json, u.preferences_json, u.onboarded, u.created_at, s.expires_at
+          FROM sessions s
+          JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash = ?`,
+    args: [tokenHash],
+  });
 
+  const row = res.rows[0];
   if (!row) return null;
 
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+  if (new Date(String(row.expires_at)).getTime() <= Date.now()) {
+    await db.execute({
+      sql: "DELETE FROM sessions WHERE token_hash = ?",
+      args: [tokenHash],
+    });
     return null;
   }
 
-  return rowToPublicUser(row);
+  return rowToPublicUser(row as unknown as Record<string, unknown>);
 }
 
 export async function destroyCurrentSession(): Promise<void> {
   const cookieStore = await cookies();
   const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
   if (rawToken) {
-    const db = getDb();
-    db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(hashToken(rawToken));
+    const db = await getDb();
+    await db.execute({
+      sql: "DELETE FROM sessions WHERE token_hash = ?",
+      args: [hashToken(rawToken)],
+    });
   }
   cookieStore.delete(SESSION_COOKIE_NAME);
 }
 
-export function findUserByEmail(email: string): UserRow | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT * FROM users WHERE email = ?")
-    .get(email.trim().toLowerCase()) as UserRow | undefined;
-  return row ?? null;
+export async function findUserByEmail(email: string): Promise<UserRow | null> {
+  const db = await getDb();
+  const res = await db.execute({
+    sql: "SELECT id, name, email, password_hash, interests_json, preferences_json, onboarded, created_at FROM users WHERE email = ?",
+    args: [email.trim().toLowerCase()],
+  });
+  const row = res.rows[0];
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    email: String(row.email),
+    password_hash: String(row.password_hash),
+    interests_json: String(row.interests_json ?? "[]"),
+    preferences_json: String(row.preferences_json ?? "{}"),
+    onboarded: Number(row.onboarded),
+    created_at: String(row.created_at),
+  };
 }
 
-export function createUser(params: {
+export async function createUser(params: {
   name: string;
   email: string;
   password: string;
-}): PublicUser {
-  const db = getDb();
+}): Promise<PublicUser> {
+  const db = await getDb();
   const id = randomUUID();
   const normalizedEmail = params.email.trim().toLowerCase();
   const passwordHash = hashPassword(params.password);
   const createdAt = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO users (id, name, email, password_hash, interests_json, preferences_json, onboarded, created_at)
-     VALUES (?, ?, ?, ?, '[]', '{}', 0, ?)`
-  ).run(id, params.name.trim(), normalizedEmail, passwordHash, createdAt);
+  await db.execute({
+    sql: `INSERT INTO users (id, name, email, password_hash, interests_json, preferences_json, onboarded, created_at)
+          VALUES (?, ?, ?, ?, '[]', '{}', 0, ?)`,
+    args: [id, params.name.trim(), normalizedEmail, passwordHash, createdAt],
+  });
 
   return {
     id,
     name: params.name.trim(),
     email: normalizedEmail,
     interests: [],
-    preferences: {},
+    preferences: normalizePreferences({}),
     onboarded: false,
     createdAt,
   };

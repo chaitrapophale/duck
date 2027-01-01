@@ -46,7 +46,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const row = findUserByEmail(user.email);
+  const row = await findUserByEmail(user.email);
   if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
     return NextResponse.json(
       { error: "Current password is incorrect." },
@@ -54,9 +54,9 @@ export async function POST(req: Request) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const newHash = hashPassword(parsed.data.newPassword);
-  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, user.id);
+  await db.execute({ sql: "UPDATE users SET password_hash = ? WHERE id = ?", args: [newHash, user.id] });
 
   return NextResponse.json({ ok: true, message: "Password updated." });
 }

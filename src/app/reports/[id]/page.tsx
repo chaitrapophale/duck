@@ -17,7 +17,7 @@ export default async function SingleReportPage({
   if (!user) redirect("/login");
 
   const { id } = await params;
-  const found = getReportByIdForUser(id, user.id);
+  const found = await getReportByIdForUser(id, user.id);
   if (!found) notFound();
 
   const r = found.report;

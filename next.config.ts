@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   devIndicators: false,
-  serverExternalPackages: ["node:sqlite"],
+  serverExternalPackages: ["@libsql/client"],
   outputFileTracingRoot: process.cwd(),
 };
 

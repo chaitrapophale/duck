@@ -736,22 +736,23 @@ Web search is turned off. Write a structured report using established knowledge 
     createdAt: new Date().toISOString(),
   };
 
-  saveReportToDb(report, activity, userId);
+  await saveReportToDb(report, activity, userId);
 
   // Create in-app notification if enabled in user settings
   if (notificationsEnabled) {
     try {
-      const db = getDb();
-      db.prepare(
-        "INSERT INTO notifications (id, user_id, title, message, report_id, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
-      ).run(
-        randomUUID(),
-        userId,
-        mode === "quick" ? "Answer ready" : "Research finished",
-        report.title.slice(0, 120),
-        report.id,
-        report.createdAt
-      );
+      const db = await getDb();
+      await db.execute({
+        sql: "INSERT INTO notifications (id, user_id, title, message, report_id, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+        args: [
+          randomUUID(),
+          userId,
+          mode === "quick" ? "Answer ready" : "Research finished",
+          report.title.slice(0, 120),
+          report.id,
+          report.createdAt,
+        ],
+      });
     } catch {
       // Non-critical
     }

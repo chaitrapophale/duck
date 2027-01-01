@@ -21,7 +21,7 @@ export async function GET(
   }
   try {
     const { id } = await context.params;
-    const found = getReportByIdForUser(id, user.id);
+    const found = await getReportByIdForUser(id, user.id);
     if (!found) {
       return NextResponse.json({ error: "Report not found." }, { status: 404 });
     }
@@ -50,26 +50,28 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid input." }, { status: 400 });
   }
 
-  const db = getDb();
-  const result = db
-    .prepare("UPDATE reports SET saved = ? WHERE id = ? AND user_id = ?")
-    .run(parsed.data.saved ? 1 : 0, id, user.id);
+  const db = await getDb();
+  const result = await db.execute({
+    sql: "UPDATE reports SET saved = ? WHERE id = ? AND user_id = ?",
+    args: [parsed.data.saved ? 1 : 0, id, user.id],
+  });
 
-  if (result.changes === 0) {
+  if (result.rowsAffected === 0) {
     return NextResponse.json({ error: "Report not found." }, { status: 404 });
   }
 
   if (parsed.data.saved && user.preferences.notificationsEnabled !== false) {
-    db.prepare(
-      "INSERT INTO notifications (id, user_id, title, message, report_id, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
-    ).run(
-      randomUUID(),
-      user.id,
-      "Report saved",
-      "Added to your Saved research.",
-      id,
-      new Date().toISOString()
-    );
+    await db.execute({
+      sql: "INSERT INTO notifications (id, user_id, title, message, report_id, is_read, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)",
+      args: [
+        randomUUID(),
+        user.id,
+        "Report saved",
+        "Added to your Saved research.",
+        id,
+        new Date().toISOString(),
+      ],
+    });
   }
 
   return NextResponse.json({ ok: true, saved: parsed.data.saved });
@@ -84,12 +86,13 @@ export async function DELETE(
     return NextResponse.json({ error: "Please log in first." }, { status: 401 });
   }
   const { id } = await context.params;
-  const db = getDb();
-  const result = db
-    .prepare("DELETE FROM reports WHERE id = ? AND user_id = ?")
-    .run(id, user.id);
+  const db = await getDb();
+  const result = await db.execute({
+    sql: "DELETE FROM reports WHERE id = ? AND user_id = ?",
+    args: [id, user.id],
+  });
 
-  if (result.changes === 0) {
+  if (result.rowsAffected === 0) {
     return NextResponse.json({ error: "Report not found." }, { status: 404 });
   }
   return NextResponse.json({ ok: true });

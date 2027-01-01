@@ -11,7 +11,7 @@ export async function GET() {
     return NextResponse.json({ error: "Please log in to view your research." }, { status: 401 });
   }
   try {
-    const reports = listRecentReportsForUser(user.id, 30);
+    const reports = await listRecentReportsForUser(user.id, 30);
     return NextResponse.json({ reports });
   } catch {
     return NextResponse.json({ error: "Could not load reports." }, { status: 500 });

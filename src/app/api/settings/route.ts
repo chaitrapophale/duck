@@ -44,11 +44,11 @@ export async function PATCH(req: Request) {
   }
 
   const nextSettings = normalizePreferences(parsed.data);
-  const db = getDb();
-  db.prepare("UPDATE users SET preferences_json = ? WHERE id = ?").run(
-    JSON.stringify(nextSettings),
-    user.id
-  );
+  const db = await getDb();
+  await db.execute({
+    sql: "UPDATE users SET preferences_json = ? WHERE id = ?",
+    args: [JSON.stringify(nextSettings), user.id],
+  });
 
   return NextResponse.json({ ok: true, settings: nextSettings });
 }

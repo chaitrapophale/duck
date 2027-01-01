@@ -27,7 +27,7 @@ export async function POST(req: Request) {
   }
 
   const { email, password } = parsed.data;
-  const row = findUserByEmail(email);
+  const row = await findUserByEmail(email);
 
   if (!row || !verifyPassword(password, row.password_hash)) {
     return NextResponse.json(

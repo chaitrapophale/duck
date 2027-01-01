@@ -1,196 +1,224 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { type Client, createClient } from "@libsql/client";
 import type { ActivityEvent, ResearchReport } from "./types";
 
-let dbInstance: DatabaseSync | null = null;
+let clientInstance: Client | null = null;
+let initPromise: Promise<void> | null = null;
 
-function getDbPath(): string {
+function getLocalDbUrl(): string {
   const configured = process.env.DATABASE_PATH?.trim();
-  if (configured) {
-    // On Vercel serverless, the project directory is read-only; route relative DB paths to /tmp.
-    if (process.env.VERCEL && !path.isAbsolute(configured)) {
-      return path.join("/tmp", path.basename(configured));
-    }
-    return path.isAbsolute(configured)
+  const resolved = configured
+    ? path.isAbsolute(configured)
       ? configured
-      : path.resolve(process.cwd(), configured);
-  }
-  if (process.env.VERCEL) {
-    return "/tmp/research.db";
-  }
-  return path.resolve(process.cwd(), "data", "research.db");
+      : path.resolve(process.cwd(), configured)
+    : path.resolve(process.cwd(), "data", "research.db");
+
+  const finalPath =
+    process.env.VERCEL && !path.isAbsolute(configured ?? "")
+      ? path.join("/tmp", path.basename(resolved))
+      : resolved;
+
+  mkdirSync(path.dirname(finalPath), { recursive: true });
+  return `file:${finalPath.replace(/\\/g, "/")}`;
 }
 
-function ensureColumn(db: DatabaseSync, table: string, column: string, definition: string) {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+export function getClient(): Client {
+  if (clientInstance) return clientInstance;
+
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  if (tursoUrl) {
+    clientInstance = createClient({
+      url: tursoUrl,
+      authToken: tursoToken || undefined,
+    });
+  } else {
+    clientInstance = createClient({
+      url: getLocalDbUrl(),
+    });
+  }
+
+  return clientInstance;
+}
+
+async function ensureColumn(db: Client, table: string, column: string, definition: string) {
+  const info = await db.execute(`PRAGMA table_info(${table})`);
+  const hasCol = info.rows.some((r) => String(r.name) === column);
+  if (!hasCol) {
+    await db.execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 
-export function getDb(): DatabaseSync {
-  if (dbInstance) return dbInstance;
+export async function getDb(): Promise<Client> {
+  const db = getClient();
 
-  const dbPath = getDbPath();
-  mkdirSync(path.dirname(dbPath), { recursive: true });
+  if (!initPromise) {
+    initPromise = (async () => {
+      await db.execute(`PRAGMA foreign_keys = ON`);
 
-  const db = new DatabaseSync(dbPath);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          interests_json TEXT NOT NULL DEFAULT '[]',
+          preferences_json TEXT NOT NULL DEFAULT '{}',
+          onboarded INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        )
+      `);
 
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      interests_json TEXT NOT NULL DEFAULT '[]',
-      preferences_json TEXT NOT NULL DEFAULT '{}',
-      onboarded INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL
-    );
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          expires_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
 
-    CREATE TABLE IF NOT EXISTS sessions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      token_hash TEXT NOT NULL UNIQUE,
-      expires_at TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS password_resets (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          token_hash TEXT NOT NULL UNIQUE,
+          expires_at TEXT NOT NULL,
+          used INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
 
-    CREATE TABLE IF NOT EXISTS password_resets (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      token_hash TEXT NOT NULL UNIQUE,
-      expires_at TEXT NOT NULL,
-      used INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS notifications (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          report_id TEXT,
+          is_read INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `);
 
-    CREATE TABLE IF NOT EXISTS notifications (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      message TEXT NOT NULL,
-      report_id TEXT,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
+      await db.execute(`
+        CREATE TABLE IF NOT EXISTS reports (
+          id TEXT PRIMARY KEY,
+          user_id TEXT,
+          question TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          topic_domain TEXT NOT NULL,
+          title TEXT NOT NULL,
+          report_json TEXT NOT NULL,
+          activity_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          saved INTEGER NOT NULL DEFAULT 0
+        )
+      `);
 
-    CREATE TABLE IF NOT EXISTS reports (
-      id TEXT PRIMARY KEY,
-      user_id TEXT,
-      question TEXT NOT NULL,
-      mode TEXT NOT NULL,
-      topic_domain TEXT NOT NULL,
-      title TEXT NOT NULL,
-      report_json TEXT NOT NULL,
-      activity_json TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      saved INTEGER NOT NULL DEFAULT 0
-    );
-  `);
+      await ensureColumn(db, "reports", "user_id", "TEXT");
+      await ensureColumn(db, "reports", "saved", "INTEGER NOT NULL DEFAULT 0");
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
 
-  // Safe migration for existing Stage 1 DBs
-  ensureColumn(db, "reports", "user_id", "TEXT");
-  ensureColumn(db, "reports", "saved", "INTEGER NOT NULL DEFAULT 0");
-
-  dbInstance = db;
+  await initPromise;
   return db;
 }
 
-export function saveReportToDb(
+export async function saveReportToDb(
   report: ResearchReport,
   activity: ActivityEvent[],
   userId: string
-): void {
-  const db = getDb();
-  const stmt = db.prepare(`
-    INSERT INTO reports (id, user_id, question, mode, topic_domain, title, report_json, activity_json, created_at, saved)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-    ON CONFLICT(id) DO UPDATE SET
-      title = excluded.title,
-      report_json = excluded.report_json,
-      activity_json = excluded.activity_json
-  `);
-  stmt.run(
-    report.id,
-    userId,
-    report.question,
-    report.mode,
-    report.topicDomain,
-    report.title,
-    JSON.stringify(report),
-    JSON.stringify(activity),
-    report.createdAt
-  );
+): Promise<void> {
+  const db = await getDb();
+  await db.execute({
+    sql: `
+      INSERT INTO reports (id, user_id, question, mode, topic_domain, title, report_json, activity_json, created_at, saved)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        report_json = excluded.report_json,
+        activity_json = excluded.activity_json
+    `,
+    args: [
+      report.id,
+      userId,
+      report.question,
+      report.mode,
+      report.topicDomain,
+      report.title,
+      JSON.stringify(report),
+      JSON.stringify(activity),
+      report.createdAt,
+    ],
+  });
 }
 
-export function getReportByIdForUser(
+export async function getReportByIdForUser(
   id: string,
   userId: string
-): { report: ResearchReport; activity: ActivityEvent[]; saved: boolean } | null {
-  const db = getDb();
-  const row = db
-    .prepare("SELECT report_json, activity_json, saved FROM reports WHERE id = ? AND user_id = ?")
-    .get(id, userId) as
-    | { report_json: string; activity_json: string; saved: number }
-    | undefined;
-
+): Promise<{ report: ResearchReport; activity: ActivityEvent[]; saved: boolean } | null> {
+  const db = await getDb();
+  const res = await db.execute({
+    sql: "SELECT report_json, activity_json, saved FROM reports WHERE id = ? AND user_id = ?",
+    args: [id, userId],
+  });
+  const row = res.rows[0];
   if (!row) return null;
+
   return {
-    report: JSON.parse(row.report_json) as ResearchReport,
-    activity: JSON.parse(row.activity_json) as ActivityEvent[],
-    saved: Boolean(row.saved),
+    report: JSON.parse(String(row.report_json)) as ResearchReport,
+    activity: JSON.parse(String(row.activity_json)) as ActivityEvent[],
+    saved: Boolean(Number(row.saved)),
   };
 }
 
-export function listRecentReportsForUser(userId: string, limit = 30): Array<{
-  id: string;
-  question: string;
-  mode: string;
-  topicDomain: string;
-  title: string;
-  createdAt: string;
-  saved: boolean;
-  sourceCount: number;
-}> {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      "SELECT id, question, mode, topic_domain, title, report_json, created_at, saved FROM reports WHERE user_id = ? ORDER BY created_at DESC LIMIT ?"
-    )
-    .all(userId, limit) as Array<{
+export async function listRecentReportsForUser(
+  userId: string,
+  limit = 30
+): Promise<
+  Array<{
     id: string;
     question: string;
     mode: string;
-    topic_domain: string;
+    topicDomain: string;
     title: string;
-    report_json: string;
-    created_at: string;
-    saved: number;
-  }>;
+    createdAt: string;
+    saved: boolean;
+    sourceCount: number;
+  }>
+> {
+  const db = await getDb();
+  const res = await db.execute({
+    sql: "SELECT id, question, mode, topic_domain, title, report_json, created_at, saved FROM reports WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+    args: [userId, limit],
+  });
 
-  return rows.map((r) => {
+  return res.rows.map((r) => {
     let sourceCount = 0;
     try {
-      const parsed = JSON.parse(r.report_json) as ResearchReport;
+      const parsed = JSON.parse(String(r.report_json)) as ResearchReport;
       sourceCount = parsed.sources?.length ?? 0;
     } catch {
       sourceCount = 0;
     }
     return {
-      id: r.id,
-      question: r.question,
-      mode: r.mode,
-      topicDomain: r.topic_domain,
-      title: r.title,
-      createdAt: r.created_at,
-      saved: Boolean(r.saved),
+      id: String(r.id),
+      question: String(r.question),
+      mode: String(r.mode),
+      topicDomain: String(r.topic_domain),
+      title: String(r.title),
+      createdAt: String(r.created_at),
+      saved: Boolean(Number(r.saved)),
       sourceCount,
     };
   });

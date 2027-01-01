@@ -34,7 +34,7 @@ export async function POST(req: Request) {
   }
 
   const { name, email, password } = parsed.data;
-  const existing = findUserByEmail(email);
+  const existing = await findUserByEmail(email);
   if (existing) {
     return NextResponse.json(
       { error: "An account with this email already exists. Please log in." },
@@ -42,7 +42,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const user = createUser({ name, email, password });
+  const user = await createUser({ name, email, password });
   await createSessionCookie(user.id);
 
   return NextResponse.json({ user }, { status: 201 });

@@ -27,30 +27,29 @@ export async function POST(req: Request) {
     );
   }
 
-  const user = findUserByEmail(parsed.data.email);
+  const user = await findUserByEmail(parsed.data.email);
   if (user) {
-    const db = getDb();
+    const db = await getDb();
     const rawToken = randomBytes(32).toString("base64url");
     const tokenHash = hashToken(rawToken);
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 30 * 60 * 1000); // 30 minutes
+    const expiresAt = new Date(now.getTime() + 30 * 60 * 1000);
 
-    db.prepare("DELETE FROM password_resets WHERE user_id = ?").run(user.id);
-    db.prepare(
-      "INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)"
-    ).run(randomUUID(), user.id, tokenHash, expiresAt.toISOString(), now.toISOString());
+    await db.execute({ sql: "DELETE FROM password_resets WHERE user_id = ?", args: [user.id] });
+    await db.execute({
+      sql: "INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+      args: [randomUUID(), user.id, tokenHash, expiresAt.toISOString(), now.toISOString()],
+    });
 
     const origin = req.headers.get("origin") || "http://localhost:3000";
     const resetLink = `${origin}/reset-password?token=${encodeURIComponent(rawToken)}`;
 
-    // No email service configured — print strictly in the server terminal only
     console.log("\n==================================================");
     console.log(`[Password Reset] For: ${user.email}`);
     console.log(`[Password Reset] Link (expires in 30 min): ${resetLink}`);
     console.log("==================================================\n");
   }
 
-  // Generic safe response to avoid leaking whether an email exists
   return NextResponse.json({
     ok: true,
     message:

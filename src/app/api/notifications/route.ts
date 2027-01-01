@@ -10,28 +10,20 @@ export async function GET() {
   if (!user) {
     return NextResponse.json({ error: "Please log in." }, { status: 401 });
   }
-  const db = getDb();
-  const rows = db
-    .prepare(
-      "SELECT id, title, message, report_id, is_read, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 40"
-    )
-    .all(user.id) as Array<{
-    id: string;
-    title: string;
-    message: string;
-    report_id: string | null;
-    is_read: number;
-    created_at: string;
-  }>;
+  const db = await getDb();
+  const res = await db.execute({
+    sql: "SELECT id, title, message, report_id, is_read, created_at FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",
+    args: [user.id],
+  });
 
   return NextResponse.json({
-    notifications: rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      message: r.message,
-      reportId: r.report_id,
-      isRead: Boolean(r.is_read),
-      createdAt: r.created_at,
+    notifications: res.rows.map((r) => ({
+      id: String(r.id),
+      title: String(r.title),
+      message: String(r.message),
+      reportId: r.report_id ? String(r.report_id) : null,
+      isRead: Boolean(Number(r.is_read)),
+      createdAt: String(r.created_at),
     })),
   });
 }
@@ -41,7 +33,10 @@ export async function PATCH() {
   if (!user) {
     return NextResponse.json({ error: "Please log in." }, { status: 401 });
   }
-  const db = getDb();
-  db.prepare("UPDATE notifications SET is_read = 1 WHERE user_id = ?").run(user.id);
+  const db = await getDb();
+  await db.execute({
+    sql: "UPDATE notifications SET is_read = 1 WHERE user_id = ?",
+    args: [user.id],
+  });
   return NextResponse.json({ ok: true });
 }

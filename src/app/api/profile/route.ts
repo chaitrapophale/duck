@@ -41,20 +41,22 @@ export async function PATCH(req: Request) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const preferences = normalizePreferences({
     ...user.preferences,
     defaultMode: parsed.data.defaultMode,
     answerStyle: parsed.data.answerStyle,
   });
-  db.prepare(
-    "UPDATE users SET name = ?, interests_json = ?, preferences_json = ? WHERE id = ?"
-  ).run(
-    parsed.data.name,
-    JSON.stringify(parsed.data.interests),
-    JSON.stringify(preferences),
-    user.id
-  );
+
+  await db.execute({
+    sql: "UPDATE users SET name = ?, interests_json = ?, preferences_json = ? WHERE id = ?",
+    args: [
+      parsed.data.name,
+      JSON.stringify(parsed.data.interests),
+      JSON.stringify(preferences),
+      user.id,
+    ],
+  });
 
   return NextResponse.json({
     ok: true,
@@ -80,17 +82,17 @@ export async function DELETE(req: Request) {
     );
   }
 
-  const row = findUserByEmail(user.email);
+  const row = await findUserByEmail(user.email);
   if (!row || !verifyPassword(parsed.data.password, row.password_hash)) {
     return NextResponse.json({ error: "Incorrect password." }, { status: 401 });
   }
 
-  const db = getDb();
-  db.prepare("DELETE FROM reports WHERE user_id = ?").run(user.id);
-  db.prepare("DELETE FROM notifications WHERE user_id = ?").run(user.id);
-  db.prepare("DELETE FROM password_resets WHERE user_id = ?").run(user.id);
-  db.prepare("DELETE FROM sessions WHERE user_id = ?").run(user.id);
-  db.prepare("DELETE FROM users WHERE id = ?").run(user.id);
+  const db = await getDb();
+  await db.execute({ sql: "DELETE FROM reports WHERE user_id = ?", args: [user.id] });
+  await db.execute({ sql: "DELETE FROM notifications WHERE user_id = ?", args: [user.id] });
+  await db.execute({ sql: "DELETE FROM password_resets WHERE user_id = ?", args: [user.id] });
+  await db.execute({ sql: "DELETE FROM sessions WHERE user_id = ?", args: [user.id] });
+  await db.execute({ sql: "DELETE FROM users WHERE id = ?", args: [user.id] });
   await destroyCurrentSession();
 
   return NextResponse.json({ ok: true });

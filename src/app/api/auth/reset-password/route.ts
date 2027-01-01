@@ -33,15 +33,15 @@ export async function POST(req: Request) {
     );
   }
 
-  const db = getDb();
+  const db = await getDb();
   const tokenHash = hashToken(parsed.data.token);
-  const row = db
-    .prepare("SELECT id, user_id, expires_at, used FROM password_resets WHERE token_hash = ?")
-    .get(tokenHash) as
-    | { id: string; user_id: string; expires_at: string; used: number }
-    | undefined;
+  const res = await db.execute({
+    sql: "SELECT id, user_id, expires_at, used FROM password_resets WHERE token_hash = ?",
+    args: [tokenHash],
+  });
+  const row = res.rows[0];
 
-  if (!row || row.used || new Date(row.expires_at).getTime() <= Date.now()) {
+  if (!row || Number(row.used) !== 0 || new Date(String(row.expires_at)).getTime() <= Date.now()) {
     return NextResponse.json(
       { error: "This reset link is invalid or has expired. Please request a new one." },
       { status: 400 }
@@ -49,10 +49,12 @@ export async function POST(req: Request) {
   }
 
   const newHash = hashPassword(parsed.data.password);
-  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, row.user_id);
-  db.prepare("UPDATE password_resets SET used = 1 WHERE id = ?").run(row.id);
-  // Invalidate existing sessions after password change
-  db.prepare("DELETE FROM sessions WHERE user_id = ?").run(row.user_id);
+  const userId = String(row.user_id);
+  const resetId = String(row.id);
+
+  await db.execute({ sql: "UPDATE users SET password_hash = ? WHERE id = ?", args: [newHash, userId] });
+  await db.execute({ sql: "UPDATE password_resets SET used = 1 WHERE id = ?", args: [resetId] });
+  await db.execute({ sql: "DELETE FROM sessions WHERE user_id = ?", args: [userId] });
 
   return NextResponse.json({ ok: true, message: "Password updated. Please log in." });
 }
